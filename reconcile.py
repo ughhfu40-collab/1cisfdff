@@ -659,7 +659,7 @@ def classify(it, period, statement, payout_days):
             issues.append(Issue("Проверить", "Зачисление расходится", KIND_OTHER, abs(paid - c_paid),
                                 f"Kaspi {fmt_money(paid)} vs 1С {fmt_money(c_paid)}; {note}"))
         elif not issues:
-            issues.append(Issue("Сходится", "Выплата до начала выписки", detail=note.capitalize()))
+            issues.append(Issue("Сходится", "Выплата до начала выписки", detail=note[0].upper() + note[1:]))
         return
     if not k_seen:
         note = f"; зачисление Kaspi {_where(paid_date, period, statement)}" if paid is not None else ""
