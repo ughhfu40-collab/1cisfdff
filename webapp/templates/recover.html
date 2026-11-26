@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Восстановление пароля — Сверка Kaspi и 1С{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>Восстановление пароля</h1>
+  <p class="muted">Введите почту и код восстановления, который был показан при создании аккаунта, и задайте новый пароль.</p>
+  {% if errors.form %}<p class="error" role="alert">{{ errors.form }}</p>{% endif %}
+  <form method="post" novalidate>
+    <input type="hidden" name="csrf" value="{{ csrf_token }}">
+    <label for="email">Электронная почта</label>
+    <input id="email" name="email" type="email" autocomplete="username" value="{{ email }}" autofocus>
+    <label for="code">Код восстановления</label>
+    <input id="code" name="code" type="text" autocomplete="one-time-code" placeholder="XXXX-XXXX-XXXX-XXXX"
+           spellcheck="false">
+    {% with pw_label='Новый пароль' %}{% include "_password_fields.html" %}{% endwith %}
+    <button type="submit" class="button button-wide">Сменить пароль</button>
+  </form>
+  <p class="form-links"><a href="{{ url_for('login') }}">Вернуться ко входу</a></p>
+</section>
+{% endblock %}

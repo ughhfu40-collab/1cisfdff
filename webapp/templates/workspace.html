@@ -1,0 +1,88 @@
+{% extends "base.html" %}
+{% block title %}Рабочий экран — Сверка Kaspi и 1С{% endblock %}
+{% block content %}
+<h1>Новая сверка</h1>
+
+{% if error %}
+<div class="error-box" role="alert" id="run-error">
+  <p><strong>Сверка не выполнена.</strong> {{ error.message }}</p>
+  {% if error.hint %}<p>{{ error.hint }}</p>{% endif %}
+  {% if error.reselect %}<p>Выберите заново: {{ error.reselect|join(', ') }}.</p>{% endif %}
+</div>
+{% endif %}
+
+<div class="layout-2">
+<section class="card">
+  <form method="post" action="{{ url_for('run') }}" enctype="multipart/form-data" data-busy="Сверяем файлы…" id="run-form">
+    <input type="hidden" name="csrf" value="{{ csrf_token }}">
+
+    {% for side, label in [('kaspi', 'Выгрузка Kaspi (.xlsx)'), ('onec', 'Выгрузка 1С (.xlsx)')] %}
+    <div class="file-field">
+      <label for="{{ side }}">{{ label }}</label>
+      <input id="{{ side }}" name="{{ side }}" type="file"
+             accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+             aria-describedby="{{ side }}-chosen">
+      <p class="file-chosen" id="{{ side }}-chosen" data-file-for="{{ side }}">
+        {% if pending.get(side) %}Выбран файл: <strong>{{ pending[side] }}</strong>. Чтобы заменить, выберите другой.
+        {% else %}Файл не выбран.{% endif %}
+      </p>
+      {% if error and error.sheet_choice and error.sheet_choice.side == side %}
+        <label for="{{ side }}_sheet">Лист с данными в файле «{{ error.sheet_choice.label }}»</label>
+        <select id="{{ side }}_sheet" name="{{ side }}_sheet">
+          {% for sh in error.sheet_choice.sheets %}<option>{{ sh }}</option>{% endfor %}
+        </select>
+      {% elif pending.get('sheets', {}).get(side) %}
+        <p class="muted">Лист: {{ pending.sheets[side] }}</p>
+        <input type="hidden" name="{{ side }}_sheet" value="{{ pending.sheets[side] }}">
+      {% endif %}
+    </div>
+    {% endfor %}
+
+    <fieldset class="dates">
+      <legend>Период сверки</legend>
+      <div class="date-row">
+        <div><label for="from">Начало</label><input id="from" name="from" type="date" value="{{ form['from'] }}" required></div>
+        <div><label for="to">Конец</label><input id="to" name="to" type="date" value="{{ form['to'] }}" required></div>
+      </div>
+    </fieldset>
+
+    <details class="advanced" {% if form.advanced %}open{% endif %}>
+      <summary>Дополнительные настройки</summary>
+      <p class="muted">Период банковской выписки. По умолчанию он совпадает с периодом сверки — оставьте поля пустыми,
+        если выписка выгружена за те же даты.</p>
+      <div class="date-row">
+        <div><label for="stmt_from">Начало выписки</label><input id="stmt_from" name="stmt_from" type="date" value="{{ form.stmt_from }}"></div>
+        <div><label for="stmt_to">Конец выписки</label><input id="stmt_to" name="stmt_to" type="date" value="{{ form.stmt_to }}"></div>
+      </div>
+    </details>
+
+    <button type="submit" class="button button-wide" id="run-button">Сверить</button>
+  </form>
+  {% if pending.get('kaspi') or pending.get('onec') %}
+  <form method="post" action="{{ url_for('clear_form') }}" class="clear-form">
+    <input type="hidden" name="csrf" value="{{ csrf_token }}">
+    <button type="submit" class="link-button">Очистить выбранные файлы</button>
+  </form>
+  {% endif %}
+</section>
+
+<aside class="card side">
+  <h2>Какие файлы подходят</h2>
+  <p>Нужны два файла Excel (.xlsx) с колонками как в демонстрационных выгрузках:</p>
+  <ul>
+    <li><a href="{{ url_for('sample', name='kaspi_sample.xlsx') }}">Пример выгрузки Kaspi</a></li>
+    <li><a href="{{ url_for('sample', name='1c_sample.xlsx') }}">Пример выгрузки 1С</a></li>
+  </ul>
+  <p class="muted">Шаблоны колонок придуманы для демо. Работу на настоящих выгрузках Kaspi и 1С ещё предстоит проверить.</p>
+  {% if runs %}
+  <h2>Последние сверки</h2>
+  <ul class="runs">
+    {% for r in runs %}
+      <li><a href="{{ url_for('run_view', run_id=r['id']) }}">{{ r['created']|ts }}</a><br>
+        <span class="muted">{{ r['kaspi_name'] }} · {{ r['onec_name'] }}</span></li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</aside>
+</div>
+{% endblock %}

@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Сверка Kaspi и 1С{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+  <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body>
+<header class="topbar">
+  <div class="wrap topbar-inner">
+    <a class="brand" href="{{ url_for('landing') }}">Сверка Kaspi&nbsp;и&nbsp;1С</a>
+    <nav class="topnav" aria-label="Основная навигация">
+      {% if current_user.is_authenticated %}
+        <a href="{{ url_for('workspace') }}">Рабочий экран</a>
+        <a href="{{ url_for('account') }}">Аккаунт</a>
+        <form method="post" action="{{ url_for('logout') }}" class="inline">
+          <input type="hidden" name="csrf" value="{{ csrf_token }}">
+          <button type="submit" class="link-button">Выйти</button>
+        </form>
+      {% else %}
+        <a href="{{ url_for('demo') }}">Пример</a>
+        <a href="{{ url_for('login') }}" class="button button-small">Войти</a>
+      {% endif %}
+    </nav>
+  </div>
+</header>
+<main class="wrap" id="main">
+  {% with messages = get_flashed_messages() %}
+    {% for m in messages %}<p class="notice" role="status">{{ m }}</p>{% endfor %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+<footer class="footer">
+  <div class="wrap footer-inner">
+    <p>Приложение работает только на этом компьютере: файлы и отчёты не отправляются в интернет.
+      Не связано с Kaspi.kz и фирмой «1С».</p>
+    {% if can_shutdown %}
+    <form method="post" action="{{ url_for('shutdown') }}" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf_token }}">
+      <button type="submit" class="link-button">Закрыть приложение</button>
+    </form>
+    {% endif %}
+  </div>
+</footer>
+</body>
+</html>

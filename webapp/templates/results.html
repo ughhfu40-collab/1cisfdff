@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{% block title %}{% if demo %}Пример сверки{% else %}Результат сверки{% endif %} — Сверка Kaspi и 1С{% endblock %}
+{% block content %}
+{% set base = url_for('demo') if demo else url_for('run_view', run_id=run['id']) %}
+{% set report = url_for('demo_report') if demo else url_for('run_report', run_id=run['id']) %}
+
+<div class="result-head">
+  <div>
+    <h1>{% if demo %}Пример сверки{% else %}Результат сверки{% endif %}</h1>
+    {% if demo %}
+      <p class="demo-badge"><strong>Демо: данные вымышлены.</strong> Это демонстрационные файлы из проекта, а не реальные выгрузки.</p>
+    {% else %}
+      <p class="muted">Запуск {{ run['created']|ts }} · Kaspi: {{ run['kaspi_name'] }} · 1С: {{ run['onec_name'] }}</p>
+    {% endif %}
+    <p>Период сверки: <strong>{{ result.period[0]|ddmmyyyy }} — {{ result.period[1]|ddmmyyyy }}</strong>.
+      Выписка: {{ result.statement[0]|ddmmyyyy }} — {{ result.statement[1]|ddmmyyyy }}.
+      Срок выплаты в демо-правилах: {{ result.payout_days }} дн. после получения заказа.</p>
+  </div>
+  <div class="download">
+    <a class="button" href="{{ report }}">Скачать Excel-отчёт</a>
+    <p class="muted">Полный отчёт всей сверки (3 листа), без учёта фильтров на экране.</p>
+    {% if not demo %}<a href="{{ url_for('workspace') }}">Новая сверка</a>{% else %}<a href="{{ url_for('login') }}">Войти и сверить свои файлы</a>{% endif %}
+  </div>
+</div>
+
+<section class="counts" aria-label="Количество строк по статусам">
+  {% for s in statuses %}
+    <a class="count count-{{ s|lower }}" href="{{ base }}?status={{ s }}"
+       aria-label="{{ s }}: {{ result.counts[s] }} — показать эти строки">
+      <span class="count-n">{{ result.counts[s] }}</span>
+      <span class="status status-{{ s|lower }}">{{ s }}</span>
+    </a>
+  {% endfor %}
+</section>
+
+{% if result.import_errors %}
+  <p class="error-box" role="status">В файлах есть строки, которые не удалось прочитать: {{ result.import_errors }}.
+    Они показаны со статусом «Уточнить» и причиной «Ошибка импорта» — в подробностях указаны файл, лист, строка и поле.</p>
+{% endif %}
+{% if not result['items'] %}
+  <p class="notice">За выбранный период операций нет{% if result.excluded %} (вне периода оставлено строк: {{ result.excluded }}){% endif %}. Проверьте даты сверки.</p>
+{% elif result.counts['Проверить'] == 0 and result.counts['Уточнить'] == 0 %}
+  <p class="notice">Расхождений не найдено: все операции сходятся или ждут выплаты.</p>
+{% endif %}
+
+{% if result.stores %}
+<section class="card">
+  <h2>Сводка по магазинам</h2>
+  <p class="muted">Суммы разного вида нельзя складывать: это не «потерянные деньги», а суммы, которые нужно проверить.</p>
+  <div class="table-scroll">
+  <table class="table summary">
+    <thead><tr><th>Магазин</th><th class="num">Проверить</th><th class="num">Уточнить</th><th class="num">Ожидание</th>
+      {% for k, t in kind_titles.items() %}<th class="num">{{ t|replace(', ₸', '') }}</th>{% endfor %}</tr></thead>
+    <tbody>
+    {% for s in result.stores %}
+      <tr><th scope="row">{{ s.store }}</th><td class="num">{{ s['Проверить'] }}</td><td class="num">{{ s['Уточнить'] }}</td>
+        <td class="num">{{ s['Ожидание'] }}</td>
+        {% for k in kind_titles %}<td class="num">{{ s.kinds[k]|money }}</td>{% endfor %}</tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+</section>
+{% endif %}
+
+<section class="card">
+  <h2>Строки</h2>
+  <form method="get" action="{{ base }}" class="filters" role="search">
+    <div><label for="f-store">Магазин</label>
+      <select id="f-store" name="store"><option value="">Все магазины</option>
+        {% for s in stores %}<option {% if s == store_f %}selected{% endif %}>{{ s }}</option>{% endfor %}</select></div>
+    <div><label for="f-status">Статус</label>
+      <select id="f-status" name="status">
+        <option value="problems" {% if status_f == 'problems' %}selected{% endif %}>Проверить и Уточнить</option>
+        <option value="all" {% if status_f == 'all' %}selected{% endif %}>Все строки</option>
+        {% for s in statuses %}<option value="{{ s }}" {% if s == status_f %}selected{% endif %}>{{ s }}</option>{% endfor %}
+      </select></div>
+    <div><label for="f-q">Номер заказа</label><input id="f-q" name="q" type="search" value="{{ q }}" placeholder="например, K-4002"></div>
+    <div class="filter-buttons"><button type="submit" class="button button-small">Показать</button>
+      <a class="button button-secondary button-small" href="{{ base }}">Сбросить</a></div>
+  </form>
+  <p class="muted" aria-live="polite">Найдено строк: {{ total }}.
+    {% if status_f == 'problems' %}Показаны только «Проверить» и «Уточнить». <a href="{{ base }}?status=all&amp;store={{ store_f|urlencode }}&amp;q={{ q|urlencode }}">Показать все строки</a>{% endif %}</p>
+
+  <div class="table-scroll">
+  <table class="table rows">
+    <thead><tr><th>Магазин</th><th>Заказ</th><th>Операция</th><th>Статус</th><th>Причина</th><th class="num">Сумма</th></tr></thead>
+    <tbody>
+    {% for it in items %}
+      <tr>
+        <td>{{ it.store }}</td>
+        <td>{{ it.order }}</td>
+        <td>{{ it.op }}</td>
+        <td><span class="status status-{{ it.status|lower }}">{{ it.status }}</span></td>
+        <td>
+          {{ it.reasons|join('; ') or '—' }}
+          <details class="row-details">
+            <summary>Подробнее</summary>
+            <dl>
+              {% if it.details %}<dt>Подробности</dt><dd><ul>{% for dtl in it.details %}<li>{{ dtl }}</li>{% endfor %}</ul></dd>{% endif %}
+              <dt>Строки в файле Kaspi</dt><dd>{{ it.rows_k }}</dd>
+              <dt>Строки в файле 1С</dt><dd>{{ it.rows_c }}</dd>
+              <dt>Статус выдачи в Kaspi</dt><dd>{{ it.kaspi_status }}</dd>
+            </dl>
+          </details>
+        </td>
+        <td class="num">{{ it.amount|money if it.amount != '0' else '—' }}</td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="empty">Нет строк по выбранным фильтрам. <a href="{{ base }}">Сбросить фильтры</a></td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+  </div>
+
+  {% if pages > 1 %}
+  <nav class="pager" aria-label="Страницы">
+    {% set qs = '&store=' ~ (store_f|urlencode) ~ '&status=' ~ (status_f|urlencode) ~ '&q=' ~ (q|urlencode) %}
+    {% if page > 1 %}<a href="{{ base }}?page={{ page - 1 }}{{ qs }}">← Назад</a>{% endif %}
+    <span>Страница {{ page }} из {{ pages }}</span>
+    {% if page < pages %}<a href="{{ base }}?page={{ page + 1 }}{{ qs }}">Вперёд →</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+{% endblock %}

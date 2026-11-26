@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Аккаунт создан — Сверка Kaspi и 1С{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>Аккаунт создан</h1>
+  <p>Аккаунт <strong>{{ email }}</strong> готов. Сохраните код восстановления — он понадобится, если вы забудете пароль.
+    Код показывается только сейчас и действует один раз.</p>
+  <div class="code-box">
+    <code id="recovery-code">{{ code }}</code>
+    <button type="button" class="button button-secondary button-small" data-copy="recovery-code">Скопировать</button>
+  </div>
+  <p class="muted">Запишите код или сохраните его в менеджере паролей.</p>
+  <a class="button button-wide" href="{{ url_for('login', email=email) }}">Я сохранил код — перейти ко входу</a>
+</section>
+{% endblock %}

@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="card narrow">
+  <h1>{{ title }}</h1>
+  <p>{{ text }}</p>
+  <p><a class="button" href="{{ url_for('landing') }}">На главную</a></p>
+</section>
+{% endblock %}

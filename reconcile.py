@@ -64,7 +64,12 @@ MAX_DIGITS = 15  # Excel хранит не больше 15 значащих ци
 
 
 class InputError(Exception):
-    """Ошибка входных данных, после которой отчёт строить нельзя."""
+    """Ошибка входных данных, после которой отчёт строить нельзя.
+    kind — вид ошибки для интерфейса, src — «Kaspi» или «1С», sheets — листы файла."""
+
+    def __init__(self, message, kind="input", src=None, sheets=None, missing=None):
+        super().__init__(message)
+        self.kind, self.src, self.sheets, self.missing = kind, src, sheets, missing
 
 
 @dataclass
@@ -235,24 +240,27 @@ def _read_table(path, sheet, columns, src):
     """Читает лист по заголовкам шаблона. Файловые ошибки -> InputError,
     ошибки ячеек -> Row.errors (строка не пропускается)."""
     if not os.path.isfile(path):
-        raise InputError(f"{src}: файл не найден: {path}")
+        raise InputError(f"{src}: файл не найден: {path}", "missing_file", src)
     try:
         wb = load_workbook(path, read_only=True, data_only=True)
     except (BadZipFile, InvalidFileException, OSError, KeyError, ValueError) as e:
-        raise InputError(f"{src}: файл {path} не открывается как XLSX ({type(e).__name__})") from e
+        raise InputError(f"{src}: файл {path} не открывается как XLSX ({type(e).__name__})",
+                         "corrupt", src) from e
     try:
         if sheet is None:
             if len(wb.sheetnames) != 1:
                 raise InputError(f"{src}: в файле {path} несколько листов {wb.sheetnames}; "
-                                 f"укажите нужный через --{'kaspi' if src == 'Kaspi' else '1c'}-sheet")
+                                 f"укажите нужный через --{'kaspi' if src == 'Kaspi' else '1c'}-sheet",
+                                 "multi_sheet", src, list(wb.sheetnames))
             sheet = wb.sheetnames[0]
         if sheet not in wb.sheetnames:
-            raise InputError(f"{src}: в файле {path} нет листа «{sheet}». Есть: {wb.sheetnames}")
+            raise InputError(f"{src}: в файле {path} нет листа «{sheet}». Есть: {wb.sheetnames}",
+                             "no_sheet", src, list(wb.sheetnames))
         ws = wb[sheet]
         it = ws.iter_rows(values_only=True)
         header = next(it, None)
         if header is None:
-            raise InputError(f"{src}: файл {path}, лист «{sheet}» пуст — нет строки заголовков")
+            raise InputError(f"{src}: файл {path}, лист «{sheet}» пуст — нет строки заголовков", "empty_sheet", src)
         names = [_norm_header(h) for h in header]
         seen, dups = {}, []
         for idx, n in enumerate(names):
@@ -262,11 +270,12 @@ def _read_table(path, sheet, columns, src):
                 dups.append(n)
             seen.setdefault(n, idx)
         if dups:
-            raise InputError(f"{src}: файл {path}, лист «{sheet}»: повторяются заголовки {sorted(set(dups))}")
+            raise InputError(f"{src}: файл {path}, лист «{sheet}»: повторяются заголовки {sorted(set(dups))}",
+                             "dup_columns", src, missing=sorted(set(dups)))
         missing = [h for h in columns.values() if h not in seen]
         if missing:
             raise InputError(f"{src}: файл {path}, лист «{sheet}»: нет обязательных колонок {missing}. "
-                             f"Шаблон: {list(columns.values())}")
+                             f"Шаблон: {list(columns.values())}", "missing_columns", src, missing=missing)
         pos = {fld: seen[h] for fld, h in columns.items()}
         rows = []
         for rownum, values in enumerate(it, start=2):
@@ -746,11 +755,12 @@ def reconcile(kaspi_path, onec_path, st_from, st_to, payout_days=DEMO_PAYOUT_DAY
     stmt_from = stmt_from or st_from
     stmt_to = stmt_to or st_to
     if st_from > st_to:
-        raise InputError(f"Начало периода сверки {st_from:%d.%m.%Y} позже конца {st_to:%d.%m.%Y}")
+        raise InputError(f"Начало периода сверки {st_from:%d.%m.%Y} позже конца {st_to:%d.%m.%Y}", "period")
     if stmt_from > stmt_to:
-        raise InputError(f"Начало периода выписки {stmt_from:%d.%m.%Y} позже конца {stmt_to:%d.%m.%Y}")
+        raise InputError(f"Начало периода выписки {stmt_from:%d.%m.%Y} позже конца {stmt_to:%d.%m.%Y}",
+                         "statement_period")
     if payout_days < 0:
-        raise InputError(f"--payout-days не может быть отрицательным: {payout_days}")
+        raise InputError(f"--payout-days не может быть отрицательным: {payout_days}", "payout_days")
     period, statement = (st_from, st_to), (stmt_from, stmt_to)
     krows = read_table(kaspi_path, kaspi_sheet, KASPI_COLUMNS, "Kaspi")
     crows = read_table(onec_path, onec_sheet, ONEC_COLUMNS, "1С")
@@ -900,6 +910,75 @@ def write_report(result, out_path, naive=False):
     wb.save(out_path)
 
 
+# ---------------------------------------------------------------- общий интерфейс CLI и веба
+
+STATUS_NAMES = ("Проверить", "Уточнить", "Ожидание", "Сходится")
+KIND_TITLES = dict(zip(SUM_KINDS, SUM_HEADERS[4:9]))
+
+
+def list_sheets(path, src):
+    """Имена листов XLSX; ошибки файла — InputError с видом ошибки."""
+    if not os.path.isfile(path):
+        raise InputError(f"{src}: файл не найден: {path}", "missing_file", src)
+    try:
+        wb = load_workbook(path, read_only=True)
+    except (BadZipFile, InvalidFileException, OSError, KeyError, ValueError) as e:
+        raise InputError(f"{src}: файл {path} не открывается как XLSX ({type(e).__name__})", "corrupt", src) from e
+    try:
+        return list(wb.sheetnames)
+    finally:
+        wb.close()
+
+
+def run_files(kaspi_path, onec_path, st_from, st_to, payout_days=DEMO_PAYOUT_DAYS, kaspi_sheet=None,
+              onec_sheet=None, stmt_from=None, stmt_to=None, out=None):
+    """Единая точка запуска сверки для CLI и веб-приложения. out — путь Excel-отчёта или None."""
+    if out is not None:
+        for p in (kaspi_path, onec_path):
+            if _same_path(out, p):
+                raise InputError(f"Путь отчёта {out} совпадает с входным файлом {p}", "out_path")
+    res = reconcile(kaspi_path, onec_path, st_from, st_to, payout_days, kaspi_sheet, onec_sheet,
+                    stmt_from, stmt_to)
+    if out is not None:
+        try:
+            write_report(res, out)
+        except OSError as e:
+            raise InputError(f"не удалось записать отчёт {out}: {e.strerror or e}", "write") from e
+    return res
+
+
+def item_to_dict(it):
+    return {
+        "store": it.store, "order": it.order, "op": TYPE_LABEL.get(it.op, "?"),
+        "rows_k": it.rows_k, "rows_c": it.rows_c, "kaspi_status": it.kaspi_status,
+        "status": it.status, "reasons": [i.reason for i in it.issues],
+        "details": [i.detail for i in it.issues if i.detail],
+        "amount": str(it.amount),
+        "import_error": any(i.reason == "Ошибка импорта" for i in it.issues),
+    }
+
+
+def result_to_dict(res):
+    """Результат сверки в виде, пригодном для JSON и веб-страницы (суммы — строки Decimal)."""
+    counts = {s: 0 for s in STATUS_NAMES}
+    for it in res.items:
+        counts[it.status] += 1
+    stores = []
+    for store, s in summarize(res).items():
+        stores.append({"store": store, "Проверить": s["Проверить"], "Уточнить": s["Уточнить"],
+                       "Ожидание": s["Ожидание"],
+                       "kinds": {k: str(s["kinds"].get(k) or Decimal(0)) for k in SUM_KINDS},
+                       "reasons": dict(s["reasons"])})
+    return {
+        "period": [res.st_from.isoformat(), res.st_to.isoformat()],
+        "statement": [res.stmt_from.isoformat(), res.stmt_to.isoformat()],
+        "payout_days": res.payout_days,
+        "counts": counts, "excluded": len(res.excluded), "stores": stores,
+        "import_errors": sum(1 for it in res.items if any(i.reason == "Ошибка импорта" for i in it.issues)),
+        "items": [item_to_dict(it) for it in res.items],
+    }
+
+
 # ---------------------------------------------------------------- CLI
 
 def _iso(s):
@@ -931,15 +1010,8 @@ def main(argv=None):
     ap.add_argument("--1c-sheet", dest="onec_sheet")
     a = ap.parse_args(argv)
     try:
-        for p in (a.kaspi, a.onec):
-            if _same_path(a.out, p):
-                raise InputError(f"Путь отчёта {a.out} совпадает с входным файлом {p}")
-        res = reconcile(a.kaspi, a.onec, a.st_from, a.st_to, a.payout_days, a.kaspi_sheet, a.onec_sheet,
-                        a.statement_from, a.statement_to)
-        try:
-            write_report(res, a.out)
-        except OSError as e:
-            raise InputError(f"не удалось записать отчёт {a.out}: {e.strerror or e}") from e
+        res = run_files(a.kaspi, a.onec, a.st_from, a.st_to, a.payout_days, a.kaspi_sheet, a.onec_sheet,
+                        a.statement_from, a.statement_to, out=a.out)
     except InputError as e:
         print(f"Ошибка: {e}", file=sys.stderr)
         return 2

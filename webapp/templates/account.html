@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Аккаунт — Сверка Kaspi и 1С{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>Аккаунт</h1>
+  <p>Вы вошли как <strong>{{ current_user.email }}</strong>.</p>
+  <h2>Сменить пароль</h2>
+  {% if done %}<p class="notice" role="status">Пароль изменён. Другие открытые входы завершены.</p>{% endif %}
+  <form method="post" novalidate>
+    <input type="hidden" name="csrf" value="{{ csrf_token }}">
+    <label for="current">Текущий пароль</label>
+    <div class="password-field">
+      <input id="current" name="current" type="password" autocomplete="current-password"
+             {% if errors.current %}aria-invalid="true" aria-describedby="cur-err"{% endif %}>
+      <button type="button" class="toggle-password" data-target="current" aria-pressed="false" aria-label="Показать пароль">Показать</button>
+    </div>
+    {% if errors.current %}<p class="field-error" id="cur-err">{{ errors.current }}</p>{% endif %}
+    {% with pw_label='Новый пароль' %}{% include "_password_fields.html" %}{% endwith %}
+    <button type="submit" class="button">Сменить пароль</button>
+  </form>
+</section>
+{% endblock %}

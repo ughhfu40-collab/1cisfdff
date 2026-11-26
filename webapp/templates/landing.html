@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+{% block content %}
+<section class="hero">
+  <div class="hero-text">
+    <h1>Сверка Kaspi и 1С по всем магазинам</h1>
+    <p class="lead">Загрузите две выгрузки и сразу увидите, какие выплаты, комиссии и возвраты требуют проверки.</p>
+    <div class="actions">
+      {% if current_user.is_authenticated %}
+        <a class="button" href="{{ url_for('workspace') }}">Открыть рабочий экран</a>
+      {% else %}
+        <a class="button" href="{{ url_for('login') }}">Войти</a>
+      {% endif %}
+      <a class="button button-secondary" href="{{ url_for('demo') }}">Попробовать на примере</a>
+    </div>
+    <p class="muted">Обработка выполняется локально на этом компьютере. Пример работает без аккаунта.</p>
+  </div>
+  <ol class="steps" aria-label="Как это работает">
+    <li><span class="step-n">1</span><div><strong>Загрузите два файла</strong><br>выгрузку Kaspi и выгрузку 1С в формате .xlsx</div></li>
+    <li><span class="step-n">2</span><div><strong>Проверьте найденные расхождения</strong><br>по магазинам, статусам и номерам заказов</div></li>
+    <li><span class="step-n">3</span><div><strong>Скачайте Excel-отчёт</strong><br>со сводкой, всеми строками и допущениями</div></li>
+  </ol>
+</section>
+
+<section class="card">
+  <h2>Как выглядит результат</h2>
+  <p class="muted">Пример из демонстрационных файлов. <strong>Данные вымышлены.</strong></p>
+  <div class="table-scroll">
+    <table class="table">
+      <thead><tr><th>Магазин</th><th>Заказ</th><th>Статус</th><th>Причина</th><th class="num">Сумма</th></tr></thead>
+      <tbody>
+      {% for it in example %}
+        <tr>
+          <td>{{ it.store }}</td><td>{{ it.order }}</td>
+          <td><span class="status status-{{ it.status|lower }}">{{ it.status }}</span></td>
+          <td>{{ it.reasons|join('; ') }}</td>
+          <td class="num">{{ it.amount|money }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p><a href="{{ url_for('demo') }}">Открыть весь пример →</a></p>
+</section>
+{% endblock %}

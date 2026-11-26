@@ -1,0 +1,13 @@
+{% extends "base.html" %}
+{% block title %}Пароль изменён — Сверка Kaspi и 1С{% endblock %}
+{% block content %}
+<section class="card narrow">
+  <h1>Пароль изменён</h1>
+  <p>Старый код восстановления больше не действует, все прежние входы завершены. Сохраните новый код:</p>
+  <div class="code-box">
+    <code id="recovery-code">{{ code }}</code>
+    <button type="button" class="button button-secondary button-small" data-copy="recovery-code">Скопировать</button>
+  </div>
+  <a class="button button-wide" href="{{ url_for('login', email=email) }}">Я сохранил код — перейти ко входу</a>
+</section>
+{% endblock %}
