@@ -515,13 +515,17 @@ def classify(it, period, statement, payout_days):
             it.issues.extend(payout_issues)
             # Сумма для сводки — из выплаты, только если выплата прошла проверку; иначе из документа.
             d = r.data
-            amt = abs(d["paid"] if (d["paid"] is not None and not payout_issues) else d["amount"])
+            paid_ok = d["paid"] is not None and not payout_issues
+            paid_seen = paid_ok and _within(d["paid_date"], _window(period, statement))
+            amt = abs(d["paid"] if paid_seen else d["amount"])
+            note = (f"; выплата {_where(d['paid_date'], period, statement)}, сумма взята из документа"
+                    if paid_ok and not paid_seen else "")
             if k:
                 it.issues.append(Issue("Проверить", "Возврат не проведён в 1С", KIND_RETURN, amt,
-                                       f"{k.ref}: возврат есть в Kaspi, в 1С документа нет"))
+                                       f"{k.ref}: возврат есть в Kaspi, в 1С документа нет{note}"))
             else:
                 it.issues.append(Issue("Проверить", "Возврат есть в 1С, нет в Kaspi", KIND_RETURN, amt,
-                                       f"{c.ref}: возврат есть в 1С, в Kaspi документа нет"))
+                                       f"{c.ref}: возврат есть в 1С, в Kaspi документа нет{note}"))
         else:
             for r in (k, c):
                 _check_payout(it.issues, r, "return")
@@ -641,6 +645,22 @@ def classify(it, period, statement, payout_days):
     win = _window(period, statement)
     k_seen = paid is not None and _within(paid_date, win)
     c_seen = c_paid is not None and _within(c_paid_date, win)
+    k_pre = paid is not None and paid_date < win[0]
+    c_pre = c_paid is not None and c_paid_date < win[0]
+    if k_pre and (c_pre or c_paid is None):
+        # Выплата отражена до начала выписки: она не «отсутствует» и не ожидается.
+        # Сверяем то, что есть в файлах, но выпиской это движение не подтверждено.
+        note = f"выплата отражена до начала выписки {win[0]:%d.%m.%Y} (Kaspi {paid_date:%d.%m.%Y})"
+        _compare_money(issues, "Комиссия", KIND_FEE, kd["fee"], cd["fee"], "Kaspi", "1С", both_empty_ok=False)
+        if c_paid is None:
+            issues.append(Issue("Проверить", "Зачисление не отражено в 1С", KIND_OTHER, paid,
+                                f"Kaspi {fmt_money(paid)}; {note}"))
+        elif _diff(paid, c_paid):
+            issues.append(Issue("Проверить", "Зачисление расходится", KIND_OTHER, abs(paid - c_paid),
+                                f"Kaspi {fmt_money(paid)} vs 1С {fmt_money(c_paid)}; {note}"))
+        elif not issues:
+            issues.append(Issue("Сходится", "Выплата до начала выписки", detail=note.capitalize()))
+        return
     if not k_seen:
         note = f"; зачисление Kaspi {_where(paid_date, period, statement)}" if paid is not None else ""
         if c_seen:

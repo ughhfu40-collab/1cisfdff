@@ -212,3 +212,33 @@ def test_matched_return_documents_without_money_movement(tmp_path):
     r = only(rows, "Возврат")
     assert r["Результат"] != "Сходится"
     assert "Документы возврата совпали" in r["Причины"] and "движение денег не проверено" in r["Причины"]
+
+
+# ------------------------------------------------------------ регрессии, воспроизведённые на 308211e
+
+DEMO_PERIOD = ["--from", "2026-11-01", "--to", "2026-11-25"]
+
+
+def test_payout_before_statement_start_is_not_missing(tmp_path):
+    k = [ksale("K-1", odate=d(2026, 10, 28), issued=d(2026, 10, 29), paid_date=d(2026, 10, 30), paid=9000)]
+    c = [csale("K-1", ddate=d(2026, 10, 29), paid_date=d(2026, 10, 30), paid=9000)]
+    rows, summary = cli(tmp_path, k, c, *DEMO_PERIOD)
+    for r in rows:
+        assert r["Причины"] != "Выдан, нет зачисления"
+        assert r["Результат"] == "Сходится" and "до начала выписки" in (r["Подробности"] or "")
+    assert all(s["Ожидаемые выплаты без зачисления, ₸"] == 0 for s in summary.values())
+
+
+def test_one_sided_return_payout_after_period_uses_document_amount(tmp_path):
+    k = [ksale("K-1"), kret("K-1", -2000, odate=d(2026, 11, 10))]
+    k[1][8], k[1][9] = d(2026, 12, 3), -1800
+    rows, summary = cli(tmp_path, k, [csale("K-1")], *NOV)
+    r = only(rows, "Возврат")
+    assert "Возврат не проведён в 1С" in r["Причины"] and r["Сумма под вопросом, ₸"] == 2000
+    assert summary["М"]["Возвраты не сведены, ₸"] == 2000
+    # то же правило для возврата, который есть только в 1С
+    c = [csale("K-1"), cret("K-1", -2000, ddate=d(2026, 11, 10))]
+    c[1][6], c[1][7] = d(2026, 12, 3), -1800
+    rows, summary = cli(tmp_path, [ksale("K-1")], c, *NOV)
+    r = only(rows, "Возврат")
+    assert "Возврат есть в 1С, нет в Kaspi" in r["Причины"] and r["Сумма под вопросом, ₸"] == 2000
