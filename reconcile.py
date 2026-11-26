@@ -1,195 +1,707 @@
-"""Локальная сверка заказов Магазина на Kaspi.kz с данными 1С.
+"""Локальная сверка операций Магазина на Kaspi.kz с данными 1С.
 Работает только с файлами на диске: без кабинетов, банков и облака.
 
 Запуск:
-  python reconcile.py kaspi.xlsx 1c.xlsx --from 2026-11-01 --to 2026-11-25 [--payout-days 3]
+  python reconcile.py kaspi.xlsx 1c.xlsx --from 2026-11-01 --to 2026-11-25 \
+      [--payout-days 3] [--out recon_report.xlsx] [--kaspi-sheet ИМЯ] [--1c-sheet ИМЯ]
 
---from/--to   период банковской выписки, которую бухгалтер загрузил в 1С;
---payout-days ГИПОТЕЗА: через сколько дней после выдачи Kaspi зачисляет деньги.
-              Реальный срок взять из договора магазина с Kaspi.
+ВНИМАНИЕ: шаблоны колонок (KASPI_COLUMNS, ONEC_COLUMNS) придуманы для демо.
+Реальные выгрузки Kaspi и 1С НЕ проверялись: названия колонок и форматы
+нужно сверить с бухгалтером.
+
+Условие демо: деньги за заказ ожидаются через --payout-days (по умолчанию 3)
+дня после получения заказа покупателем. Сам срок — допущение демо; привязка
+к получению заказа взята из правила Kaspi:
+https://guide.kaspi.kz/partner/ru/shop/returns/q1346
 """
 import argparse
+import os
+import re
+import sys
 from collections import defaultdict
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from zipfile import BadZipFile
+
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Font, PatternFill, Alignment
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils.exceptions import InvalidFileException
 
-TOLERANCE = 1  # ₸, допуск на округление
-FILLS = {"Проверить": "F8D7DA", "Уточнить": "FFE5B4", "Ожидание": "FFF3CD", "Сходится": "D4EDDA"}
+DEMO_PAYOUT_DAYS = 3
+TOLERANCE = Decimal("1.00")  # ₸, допуск на округление (включительно)
+CENT = Decimal("0.01")
+KASPI_RULE_URL = "https://guide.kaspi.kz/partner/ru/shop/returns/q1346"
+
+# Поддерживаемые шаблоны: внутреннее имя поля -> заголовок колонки (НЕ ПРОВЕРЕНО на реальных выгрузках).
+KASPI_COLUMNS = {
+    "store": "Магазин", "order": "Номер заказа", "date": "Дата заказа",
+    "status": "Статус выдачи", "issued": "Дата выдачи", "type": "Тип",
+    "amount": "Сумма, ₸", "fee": "Комиссия, ₸", "paid_date": "Дата зачисления",
+    "paid": "Зачислено, ₸",
+}
+ONEC_COLUMNS = {
+    "store": "Магазин", "order": "Номер заказа", "date": "Дата документа",
+    "type": "Тип", "amount": "Выручка, ₸", "fee": "Комиссия в 1С, ₸",
+    "paid_date": "Дата поступления на счёт", "paid": "Поступило, ₸",
+}
+FIELD_KIND = {"store": "id", "order": "id", "date": "date", "issued": "date",
+              "paid_date": "date", "status": "text", "type": "text",
+              "amount": "money", "fee": "money", "paid": "money"}
+KASPI_TYPES = {"Продажа": "sale", "Возврат": "return"}
+ONEC_TYPES = {"Реализация": "sale", "Возврат": "return"}
+TYPE_LABEL = {"sale": "Продажа", "return": "Возврат"}
+
+STATUS_ORDER = {"Уточнить": 0, "Проверить": 1, "Ожидание": 2, "Сходится": 3}
+FILLS = {s: PatternFill("solid", fgColor=c) for s, c in
+         {"Проверить": "F8D7DA", "Уточнить": "FFE5B4", "Ожидание": "FFF3CD", "Сходится": "D4EDDA"}.items()}
+
+# Вид суммы под вопросом: суммы разных видов нельзя складывать в «потерянные деньги».
+KIND_EXPECTED, KIND_FEE, KIND_RETURN, KIND_OTHER = "expected", "fee", "return", "other"
 
 
-def as_date(v):
-    return v.date() if isinstance(v, datetime) else v
+class InputError(Exception):
+    """Ошибка входных данных, после которой отчёт строить нельзя."""
 
 
-def load_kaspi(path):
-    rows = list(load_workbook(path, data_only=True).active.iter_rows(values_only=True))[1:]
-    out = {}
-    for r in rows:
-        if not r or not r[1]:
+@dataclass
+class Row:
+    src: str          # "Kaspi" или "1С"
+    file: str
+    sheet: str
+    rownum: int       # номер строки в Excel
+    data: dict
+    errors: list = field(default_factory=list)
+
+    @property
+    def ref(self):
+        return f"{self.src} стр. {self.rownum}"
+
+
+@dataclass
+class Issue:
+    status: str
+    reason: str
+    kind: str = KIND_OTHER
+    amount: Decimal = Decimal(0)
+    detail: str = ""
+
+
+@dataclass
+class Item:
+    store: str
+    order: str
+    op: str                    # sale / return / ? (неизвестно)
+    k: list = field(default_factory=list)
+    c: list = field(default_factory=list)
+    issues: list = field(default_factory=list)
+    status: str = "Сходится"
+    kaspi_status: str = "—"
+
+    @property
+    def amount(self):
+        return sum((i.amount for i in self.issues), Decimal(0))
+
+    @property
+    def rows_k(self):
+        return ", ".join(str(n) for n in sorted(r.rownum for r in self.k)) or "—"
+
+    @property
+    def rows_c(self):
+        return ", ".join(str(n) for n in sorted(r.rownum for r in self.c)) or "—"
+
+
+# ---------------------------------------------------------------- парсинг ячеек
+
+_MONEY_TEXT = re.compile(r"^-?\d+(?:[.,]\d{1,2})?$")
+_DATE_FORMATS = ("%Y-%m-%d", "%d.%m.%Y")
+
+
+def fmt_money(v):
+    if v is None:
+        return "пусто"
+    s = f"{v:,.2f}".replace(",", " ").replace(".", ",")
+    return s[:-3] if s.endswith(",00") else s
+
+
+def parse_money(v):
+    """Деньги -> Decimal с точностью до тиына. Пустая ячейка -> None (это не ноль)."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        raise ValueError(f"логическое значение {v!r} вместо суммы")
+    if isinstance(v, int):
+        return Decimal(v)
+    if isinstance(v, float):
+        return Decimal(repr(v)).quantize(CENT)
+    if isinstance(v, Decimal):
+        return v.quantize(CENT)
+    if isinstance(v, str):
+        s = v.replace(" ", "").replace(" ", "").strip()
+        if s == "":
+            return None
+        if not _MONEY_TEXT.match(s):
+            raise ValueError(f"текст {v!r} не похож на сумму (поддерживается 1234,50 или 1 234.50)")
+        return Decimal(s.replace(",", ".")).quantize(CENT)
+    raise ValueError(f"тип {type(v).__name__} вместо суммы")
+
+
+def parse_date(v):
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    if isinstance(v, str):
+        s = v.strip()
+        if s == "":
+            return None
+        for f in _DATE_FORMATS:
+            try:
+                return datetime.strptime(s, f).date()
+            except ValueError:
+                pass
+        raise ValueError(f"текст {v!r} не похож на дату (поддерживается 2026-11-18 или 18.11.2026)")
+    raise ValueError(f"тип {type(v).__name__} вместо даты")
+
+
+def parse_id(v):
+    """Идентификатор: обрезаем пробелы по краям, ведущие нули сохраняются (если ячейка текстовая)."""
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        raise ValueError(f"логическое значение {v!r} вместо идентификатора")
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        if v.is_integer():
+            return str(int(v))
+        raise ValueError(f"дробное число {v!r} вместо идентификатора")
+    if isinstance(v, str):
+        s = v.strip()
+        return s or None
+    raise ValueError(f"тип {type(v).__name__} вместо идентификатора")
+
+
+def parse_text(v):
+    if v is None:
+        return None
+    if not isinstance(v, str):
+        raise ValueError(f"тип {type(v).__name__} вместо текста")
+    s = " ".join(v.split())
+    return s or None
+
+
+PARSERS = {"money": parse_money, "date": parse_date, "id": parse_id, "text": parse_text}
+
+
+def _norm_header(v):
+    return " ".join(str(v).split()) if v is not None else ""
+
+
+# ---------------------------------------------------------------- импорт файла
+
+def read_table(path, sheet, columns, src):
+    """Читает лист по заголовкам шаблона. Файловые ошибки -> InputError,
+    ошибки ячеек -> Row.errors (строка не пропускается)."""
+    if not os.path.isfile(path):
+        raise InputError(f"{src}: файл не найден: {path}")
+    try:
+        wb = load_workbook(path, read_only=True, data_only=True)
+    except (BadZipFile, InvalidFileException, OSError, KeyError, ValueError) as e:
+        raise InputError(f"{src}: файл {path} не открывается как XLSX ({type(e).__name__})") from e
+    try:
+        if sheet is None:
+            if len(wb.sheetnames) != 1:
+                raise InputError(f"{src}: в файле {path} несколько листов {wb.sheetnames}; "
+                                 f"укажите нужный через --{'kaspi' if src == 'Kaspi' else '1c'}-sheet")
+            sheet = wb.sheetnames[0]
+        if sheet not in wb.sheetnames:
+            raise InputError(f"{src}: в файле {path} нет листа «{sheet}». Есть: {wb.sheetnames}")
+        ws = wb[sheet]
+        it = ws.iter_rows(values_only=True)
+        header = next(it, None)
+        if header is None:
+            raise InputError(f"{src}: файл {path}, лист «{sheet}» пуст — нет строки заголовков")
+        names = [_norm_header(h) for h in header]
+        seen, dups = {}, []
+        for idx, n in enumerate(names):
+            if not n:
+                continue
+            if n in seen:
+                dups.append(n)
+            seen.setdefault(n, idx)
+        if dups:
+            raise InputError(f"{src}: файл {path}, лист «{sheet}»: повторяются заголовки {sorted(set(dups))}")
+        missing = [h for h in columns.values() if h not in seen]
+        if missing:
+            raise InputError(f"{src}: файл {path}, лист «{sheet}»: нет обязательных колонок {missing}. "
+                             f"Шаблон: {list(columns.values())}")
+        pos = {fld: seen[h] for fld, h in columns.items()}
+        rows = []
+        for rownum, values in enumerate(it, start=2):
+            values = tuple(values) + (None,) * max(0, len(names) - len(values))
+            if all(v is None or (isinstance(v, str) and not v.strip()) for v in values):
+                continue
+            data, errors = {}, []
+            for fld, idx in pos.items():
+                try:
+                    data[fld] = PARSERS[FIELD_KIND[fld]](values[idx])
+                except ValueError as e:
+                    data[fld] = None
+                    errors.append(f"{os.path.basename(path)}, лист «{sheet}», строка {rownum}, "
+                                  f"поле «{columns[fld]}»: {e}")
+            for fld in ("store", "order"):
+                if data.get(fld) is None and not any(f"«{columns[fld]}»" in e for e in errors):
+                    errors.append(f"{os.path.basename(path)}, лист «{sheet}», строка {rownum}, "
+                                  f"поле «{columns[fld]}»: пусто")
+            rows.append(Row(src, path, sheet, rownum, data, errors))
+        return rows
+    finally:
+        wb.close()
+
+
+# ---------------------------------------------------------------- сопоставление
+
+def _op(row):
+    types = KASPI_TYPES if row.src == "Kaspi" else ONEC_TYPES
+    return types.get(row.data.get("type"))
+
+
+def _sort_key(r):
+    d = r.data
+    return (d.get("date") or date.min, d.get("amount") if d.get("amount") is not None else Decimal(0),
+            d.get("fee") or Decimal(0), d.get("paid") or Decimal(0), r.src, r.rownum)
+
+
+def match(krows, crows):
+    """Сопоставляет операции внутри «магазин + номер заказа + тип». Неоднозначное -> Уточнить."""
+    items = []
+    groups = defaultdict(lambda: ([], []))
+    for r in krows + crows:
+        d = r.data
+        if r.errors and (d.get("store") is None or d.get("order") is None):
+            it = Item(d.get("store") or "?", d.get("order") or "?", "?")
+            (it.k if r.src == "Kaspi" else it.c).append(r)
+            it.issues.append(Issue("Уточнить", "Ошибка импорта", detail="; ".join(r.errors)))
+            items.append(it)
             continue
-        store, order, odate, status, issued, typ, amount, fee, pdate, paid = r[:10]
-        out[(store, order)] = dict(store=store, order=order, date=as_date(odate),
-                                   status=status, issued=as_date(issued), type=typ,
-                                   amount=amount or 0, fee=fee or 0,
-                                   paid_date=as_date(pdate), paid=paid)
-    return out
+        groups[(d["store"], d["order"])][0 if r.src == "Kaspi" else 1].append(r)
 
-
-def load_1c(path):
-    rows = list(load_workbook(path, data_only=True).active.iter_rows(values_only=True))[1:]
-    out = {}
-    for r in rows:
-        if not r or not r[1]:
+    for (store, order), (ks, cs) in groups.items():
+        ks, cs = sorted(ks, key=_sort_key), sorted(cs, key=_sort_key)
+        bad = [r for r in ks + cs if r.errors]
+        if bad:
+            it = Item(store, order, "?", ks, cs)
+            it.issues.append(Issue("Уточнить", "Ошибка импорта",
+                                   detail="; ".join(e for r in bad for e in r.errors)))
+            items.append(it)
             continue
-        store, order, ddate, typ, amount, fee, pdate, paid = r[:8]
-        out[(store, order)] = dict(store=store, order=order, date=as_date(ddate), type=typ,
-                                   amount=amount or 0, fee=fee or 0,
-                                   paid_date=as_date(pdate), paid=paid)
-    return out
+        unknown = [r for r in ks + cs if _op(r) is None]
+        for r in unknown:
+            it = Item(store, order, "?")
+            (it.k if r.src == "Kaspi" else it.c).append(r)
+            it.issues.append(Issue("Уточнить", "Незнакомый тип операции",
+                                   detail=f"{r.ref}: «{r.data.get('type')}»"))
+            items.append(it)
+        ks = [r for r in ks if _op(r)]
+        cs = [r for r in cs if _op(r)]
+
+        # Продажи: однозначно только одна строка с каждой стороны.
+        k_s = [r for r in ks if _op(r) == "sale"]
+        c_s = [r for r in cs if _op(r) == "sale"]
+        if len(k_s) > 1 or len(c_s) > 1:
+            it = Item(store, order, "sale", k_s, c_s)
+            it.issues.append(Issue("Уточнить", "Несколько продаж по одному заказу",
+                                   detail="Нельзя однозначно сопоставить строки: "
+                                          + ", ".join(r.ref for r in k_s + c_s)))
+            items.append(it)
+        elif k_s or c_s:
+            items.append(Item(store, order, "sale", k_s, c_s))
+
+        # Возвраты: пара только при единственном совпадении суммы с каждой стороны.
+        k_r = [r for r in ks if _op(r) == "return"]
+        c_r = [r for r in cs if _op(r) == "return"]
+        by_amt = defaultdict(lambda: ([], []))
+        for r in k_r:
+            by_amt[r.data["amount"]][0].append(r)
+        for r in c_r:
+            by_amt[r.data["amount"]][1].append(r)
+        left_k, left_c = [], []
+        for amt in sorted(by_amt, key=lambda a: (a is None, a or 0)):
+            ka, ca = by_amt[amt]
+            if len(ka) == 1 and len(ca) == 1:
+                items.append(Item(store, order, "return", ka, ca))
+            elif ka and ca:
+                it = Item(store, order, "return", ka, ca)
+                it.issues.append(Issue("Уточнить", "Несколько возвратов на одну сумму",
+                                       detail="Нельзя однозначно сопоставить строки: "
+                                              + ", ".join(r.ref for r in ka + ca)))
+                items.append(it)
+            else:
+                left_k += ka
+                left_c += ca
+        if left_k and left_c:
+            it = Item(store, order, "return", left_k, left_c)
+            it.issues.append(Issue("Уточнить", "Возвраты не сопоставляются по сумме",
+                                   detail="Суммы возвратов в Kaspi и 1С разные: "
+                                          + ", ".join(f"{r.ref} ({fmt_money(r.data['amount'])})"
+                                                      for r in left_k + left_c)))
+            items.append(it)
+        else:
+            for r in left_k:
+                items.append(Item(store, order, "return", [r], []))
+            for r in left_c:
+                items.append(Item(store, order, "return", [], [r]))
+    return items
 
 
-def classify(k, c, st_from, st_to, payout_days):
-    """Возвращает (статус, причина, подробности, сумма под вопросом в ₸)."""
+# ---------------------------------------------------------------- проверки
+
+def _diff(a, b):
+    return abs(a - b) > TOLERANCE
+
+
+def _compare_money(issues, label, kind, kv, cv, kname, cname):
+    """Сравнивает одно денежное поле. Пустое и ноль — разные значения."""
+    if kv is None and cv is None:
+        return
+    if kv is None or cv is None:
+        issues.append(Issue("Уточнить", f"Пустое значение: {label}",
+                            detail=f"{kname} {fmt_money(kv)} vs {cname} {fmt_money(cv)}"))
+    elif _diff(kv, cv):
+        issues.append(Issue("Проверить", f"{label} расходится", kind, abs(kv - cv),
+                            f"Kaspi {fmt_money(kv)} vs 1С {fmt_money(cv)}"))
+
+
+def _check_sign(issues, r, op):
+    a = r.data.get("amount")
+    if a is None:
+        issues.append(Issue("Уточнить", "Пустая сумма операции", detail=r.ref))
+    elif (op == "sale" and a <= 0) or (op == "return" and a >= 0):
+        issues.append(Issue("Уточнить", "Знак суммы не соответствует типу операции",
+                            detail=f"{r.ref}: {TYPE_LABEL[op]} на {fmt_money(a)}"))
+
+
+def classify(it, st_from, st_to, payout_days):
+    if it.issues:           # неоднозначность или ошибка импорта уже найдены
+        return
+    k = it.k[0] if it.k else None
+    c = it.c[0] if it.c else None
+    for r in it.k + it.c:
+        _check_sign(it.issues, r, it.op)
+    if it.issues:
+        return
+    kd = k.data if k else None
+    cd = c.data if c else None
+
+    if it.op == "return":
+        if k and not c:
+            amt = abs(kd["paid"] if kd["paid"] is not None else kd["amount"])
+            it.issues.append(Issue("Проверить", "Возврат не проведён в 1С", KIND_RETURN, amt,
+                                   f"{k.ref}: возврат есть в Kaspi, в 1С документа нет"))
+        elif c and not k:
+            it.issues.append(Issue("Проверить", "Возврат есть в 1С, нет в Kaspi", KIND_RETURN,
+                                   abs(cd["amount"]), f"{c.ref}"))
+        else:
+            _compare_money(it.issues, "Комиссия по возврату", KIND_FEE, kd["fee"], cd["fee"], "Kaspi", "1С")
+            _compare_money(it.issues, "Зачисление по возврату", KIND_OTHER, kd["paid"], cd["paid"], "Kaspi", "1С")
+        return
+
+    # --- продажа
     if k and not c:
-        if k["type"] == "Возврат":
-            return ("Проверить", "Возврат не проведён в 1С",
-                    "Возврат есть в Kaspi, в 1С документа нет", abs(k["paid"] or k["amount"]))
-        return "Проверить", "Нет в 1С", "Заказ есть в Kaspi, в 1С нет", k["amount"]
+        it.kaspi_status = kd.get("status") or "—"
+        it.issues.append(Issue("Проверить", "Нет в 1С", KIND_OTHER, kd["amount"],
+                               f"{k.ref}: заказ есть в Kaspi, в 1С нет"))
+        return
     if c and not k:
-        return "Проверить", "Нет в Kaspi", "Есть в 1С, нет в Kaspi: дубль или ошибка номера?", c["amount"]
-    if abs(k["amount"] - c["amount"]) > TOLERANCE:
-        return ("Проверить", "Сумма продажи", f"Kaspi {k['amount']:_} vs 1С {c['amount']:_}",
-                abs(k["amount"] - c["amount"]))
+        it.issues.append(Issue("Проверить", "Нет в Kaspi", KIND_OTHER, cd["amount"],
+                               f"{c.ref}: есть в 1С, нет в Kaspi — дубль или ошибка номера?"))
+        return
 
-    net = k["amount"] - k["fee"]
-    if k["type"] == "Продажа" and k["paid"] is None:
-        if not k["status"]:
-            return ("Уточнить", "Неизвестен статус выдачи",
-                    "Нет статуса выдачи: нельзя решить, ждать ли деньги", net)
-        if k["status"] == "В пути":
-            days = (st_to - k["date"]).days
-            return ("Ожидание", "Заказ не выдан",
-                    f"В пути {days} дн.: деньги до выдачи не ожидаются", 0)
-        if k["status"] == "Выдан":
-            due = k["issued"] + timedelta(days=payout_days)
-            if due <= st_to:
-                return ("Проверить", "Выдан, нет зачисления",
-                        f"Выдан {k['issued']:%d.%m}, ожидали до {due:%d.%m}, выписка по {st_to:%d.%m}", net)
-            return ("Ожидание", "Срок выплаты после конца выписки",
-                    f"Выдан {k['issued']:%d.%m}, срок {due:%d.%m} позже конца выписки {st_to:%d.%m}", 0)
+    it.kaspi_status = kd.get("status") or "—"
+    issues = it.issues
+    if _diff(kd["amount"], cd["amount"]):
+        issues.append(Issue("Проверить", "Сумма продажи расходится", KIND_OTHER,
+                            abs(kd["amount"] - cd["amount"]),
+                            f"Kaspi {fmt_money(kd['amount'])} vs 1С {fmt_money(cd['amount'])}"))
+    net = kd["amount"] - (kd["fee"] or 0)
+    status, issued, odate = kd.get("status"), kd.get("issued"), kd.get("date")
+    paid, paid_date = kd.get("paid"), kd.get("paid_date")
 
-    if k["paid"] is not None:
-        if abs(k["fee"] - c["fee"]) > TOLERANCE:
-            return ("Проверить", "Комиссия расходится",
-                    f"Kaspi {k['fee']:_} vs 1С {c['fee']:_}", abs(k["fee"] - c["fee"]))
-        if c["paid"] is None or abs(k["paid"] - c["paid"]) > TOLERANCE:
-            return ("Проверить", "Зачисление расходится",
-                    f"Kaspi {k['paid']:_} vs 1С {c['paid']}", abs(k["paid"] - (c["paid"] or 0)))
-    return "Сходится", "", "", 0
+    if status is None:
+        issues.append(Issue("Уточнить", "Неизвестен статус выдачи", KIND_EXPECTED, net,
+                            "Нет статуса выдачи: нельзя решить, ждать ли деньги"))
+        return
+    if status not in ("Выдан", "В пути"):
+        issues.append(Issue("Уточнить", "Незнакомый статус выдачи", KIND_EXPECTED, net,
+                            f"Статус «{status}» не входит в шаблон (Выдан / В пути)"))
+        return
+    if (paid is None) != (paid_date is None):
+        issues.append(Issue("Уточнить", "Противоречивые даты",
+                            detail="Зачисление указано без даты или дата без суммы"))
+        return
+
+    if status == "В пути":
+        if issued is not None or paid is not None:
+            issues.append(Issue("Уточнить", "Противоречивые даты",
+                                detail="Заказ «В пути», но есть дата выдачи или зачисление"))
+        elif cd.get("paid") is not None:
+            issues.append(Issue("Уточнить", "В 1С есть поступление, а Kaspi: «В пути»", KIND_OTHER,
+                                cd["paid"], f"1С {fmt_money(cd['paid'])}: проверьте статус заказа"))
+        elif not issues:
+            issues.append(Issue("Ожидание", "Заказ не выдан",
+                                detail=f"В пути {(st_to - odate).days} дн.: деньги до выдачи не ожидаются"))
+        return
+
+    # status == "Выдан"
+    if issued is None:
+        issues.append(Issue("Уточнить", "Пустая дата выдачи", KIND_EXPECTED, net,
+                            "Заказ «Выдан», но дата выдачи не указана"))
+        return
+    if odate and issued < odate:
+        issues.append(Issue("Уточнить", "Противоречивые даты",
+                            detail=f"Выдан {issued:%d.%m} раньше даты заказа {odate:%d.%m}"))
+        return
+    if paid_date and paid_date < issued:
+        issues.append(Issue("Уточнить", "Противоречивые даты",
+                            detail=f"Зачисление {paid_date:%d.%m} раньше выдачи {issued:%d.%m}"))
+        return
+
+    if paid is None:
+        due = issued + timedelta(days=payout_days)
+        if cd.get("paid") is not None:
+            issues.append(Issue("Проверить", "В 1С поступление, в Kaspi зачисления нет", KIND_OTHER,
+                                cd["paid"], f"1С {fmt_money(cd['paid'])}"))
+        elif due < st_from:
+            issues.append(Issue("Уточнить", "Выписка не покрывает дату", KIND_EXPECTED, net,
+                                f"Выплата ожидалась до {due:%d.%m}, а выписка начинается {st_from:%d.%m}"))
+        elif due > st_to:
+            if not issues:
+                issues.append(Issue("Ожидание", "Срок выплаты после конца выписки",
+                                    detail=f"Выдан {issued:%d.%m}, срок {due:%d.%m} позже конца выписки {st_to:%d.%m}"))
+        else:
+            issues.append(Issue("Проверить", "Выдан, нет зачисления", KIND_EXPECTED, net,
+                                f"Выдан {issued:%d.%m}, ожидали до {due:%d.%m}, выписка по {st_to:%d.%m}"))
+        return
+
+    # Зачисление есть: сравниваем комиссию и зачисление независимо.
+    _compare_money(issues, "Комиссия", KIND_FEE, kd["fee"], cd["fee"], "Kaspi", "1С")
+    if cd.get("paid") is None:
+        issues.append(Issue("Проверить", "Зачисление не отражено в 1С", KIND_OTHER, paid,
+                            f"Kaspi {fmt_money(paid)} vs 1С пусто"))
+    elif _diff(paid, cd["paid"]):
+        issues.append(Issue("Проверить", "Зачисление расходится", KIND_OTHER, abs(paid - cd["paid"]),
+                            f"Kaspi {fmt_money(paid)} vs 1С {fmt_money(cd['paid'])}"))
 
 
-def autosize(ws, widths):
-    for col, w in widths.items():
-        ws.column_dimensions[col].width = w
-    for cell in ws[1]:
-        cell.font = Font(bold=True)
-        cell.alignment = Alignment(wrap_text=True, vertical="top")
+def _final_status(it):
+    if not it.issues:
+        return "Сходится"
+    return min((i.status for i in it.issues), key=STATUS_ORDER.get)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("kaspi")
-    ap.add_argument("onec")
-    ap.add_argument("--from", dest="st_from", required=True)
-    ap.add_argument("--to", dest="st_to", required=True)
-    ap.add_argument("--payout-days", type=int, default=3)
-    a = ap.parse_args()
-    st_from, st_to = date.fromisoformat(a.st_from), date.fromisoformat(a.st_to)
-    k, c = load_kaspi(a.kaspi), load_1c(a.onec)
+def _primary_date(it):
+    rows = it.k or it.c
+    dates = [r.data.get("date") for r in rows]
+    return None if any(d is None for d in dates) else min(dates)
 
-    results = []
-    for key in sorted(set(k) | set(c)):
-        kr, cr = k.get(key), c.get(key)
-        status, reason, detail, amount = classify(kr, cr, st_from, st_to, a.payout_days)
-        base = kr or cr
-        results.append(dict(store=base["store"], order=base["order"],
-                            kaspi_status=(kr or {}).get("status") or "—",
-                            status=status, reason=reason, detail=detail.replace("_", " "), amount=amount))
 
+@dataclass
+class Result:
+    items: list
+    excluded: list
+    st_from: date
+    st_to: date
+    payout_days: int
+
+
+def reconcile(kaspi_path, onec_path, st_from, st_to, payout_days=DEMO_PAYOUT_DAYS,
+              kaspi_sheet=None, onec_sheet=None):
+    if st_from > st_to:
+        raise InputError(f"Начало периода {st_from:%d.%m.%Y} позже конца {st_to:%d.%m.%Y}")
+    if payout_days < 0:
+        raise InputError(f"--payout-days не может быть отрицательным: {payout_days}")
+    krows = read_table(kaspi_path, kaspi_sheet, KASPI_COLUMNS, "Kaspi")
+    crows = read_table(onec_path, onec_sheet, ONEC_COLUMNS, "1С")
+    items, excluded = [], []
+    for it in match(krows, crows):
+        d = _primary_date(it)
+        # Дата операции решает, входит ли она в период. Без даты строку не исключаем.
+        if d is not None and not (st_from <= d <= st_to) and not it.issues:
+            excluded.append(it)
+            continue
+        classify(it, st_from, st_to, payout_days)
+        it.status = _final_status(it)
+        items.append(it)
+    items.sort(key=lambda i: (STATUS_ORDER[i.status], i.store, i.order, i.op,
+                              str(_primary_date(i) or ""), str(i.amount)))
+    return Result(items, excluded, st_from, st_to, payout_days)
+
+
+# ---------------------------------------------------------------- отчёт
+
+ROW_HEADERS = ["Магазин", "Заказ", "Операция", "Строки Kaspi", "Строки 1С", "Статус выдачи (Kaspi)",
+               "Результат", "Причины", "Подробности", "Сумма под вопросом, ₸"]
+SUM_HEADERS = ["Магазин", "Проверить, строк", "Уточнить, строк", "Ожидание, строк",
+               "Ожидаемые выплаты без зачисления, ₸", "Разницы по комиссиям, ₸",
+               "Возвраты не сведены, ₸", "Прочие расхождения, ₸", "Причины (строк)"]
+KIND_COL = {KIND_EXPECTED: 4, KIND_FEE: 5, KIND_RETURN: 6, KIND_OTHER: 7}
+MONEY_FMT = "# ##0.00"
+
+
+def _row_values(it):
+    return [it.store, it.order, TYPE_LABEL.get(it.op, "?"), it.rows_k, it.rows_c, it.kaspi_status,
+            it.status, "; ".join(i.reason for i in it.issues),
+            "; ".join(i.detail for i in it.issues if i.detail), it.amount or None]
+
+
+def summarize(result):
+    by_store = {}
+    for it in result.items:
+        s = by_store.setdefault(it.store, {"Проверить": 0, "Уточнить": 0, "Ожидание": 0,
+                                           "kinds": defaultdict(Decimal), "reasons": defaultdict(int)})
+        if it.status in ("Проверить", "Уточнить", "Ожидание"):
+            s[it.status] += 1
+        if it.status in ("Проверить", "Уточнить"):
+            for i in it.issues:
+                s["kinds"][i.kind] += i.amount
+                s["reasons"][i.reason] += 1
+    return by_store
+
+
+def write_report(result, out_path, naive=False):
+    """naive=True воспроизводит старый способ записи (ws.max_row на каждую строку) — только для замера."""
     wb = Workbook()
-    # --- Лист 1: сводка для решения
     ss = wb.active
     ss.title = "Сводка"
-    ss.append([f"Выписка {st_from:%d.%m.%Y}–{st_to:%d.%m.%Y}. Срок выплаты после выдачи: "
-               f"{a.payout_days} дн. (гипотеза). Данные вымышленные."])
+    notes = [
+        f"Выписка {result.st_from:%d.%m.%Y}–{result.st_to:%d.%m.%Y}. Условие демо: деньги ожидаются через "
+        f"{result.payout_days} дн. после получения заказа покупателем ({KASPI_RULE_URL}).",
+        "Данные вымышленные. Схемы колонок Kaspi и 1С НЕ проверены на реальных выгрузках.",
+        "Суммы в колонках разного вида: их нельзя складывать и считать потерянными деньгами.",
+        f"Исключено вне периода по дате операции: {len(result.excluded)}.",
+    ]
+    for n in notes:
+        ss.append([n])
+        ss.cell(row=ss.max_row, column=1).font = Font(italic=True)
     ss.append([])
-    ss.append(["Магазин", "Проверить, строк", "Проверить, ₸", "Причины (строк / ₸)",
-               "Уточнить статус, строк", "Ожидание, строк"])
-    by_store = defaultdict(list)
-    for r in results:
-        by_store[r["store"]].append(r)
-    for store, rows in by_store.items():
-        chk = [r for r in rows if r["status"] == "Проверить"]
-        reasons = defaultdict(lambda: [0, 0])
-        for r in chk:
-            reasons[r["reason"]][0] += 1
-            reasons[r["reason"]][1] += r["amount"]
-        reason_txt = "; ".join(f"{n}: {cnt} / {s:_} ₸".replace("_", " ")
-                               for n, (cnt, s) in reasons.items()) or "—"
-        ss.append([store, len(chk), sum(r["amount"] for r in chk), reason_txt,
-                   sum(r["status"] == "Уточнить" for r in rows),
-                   sum(r["status"] == "Ожидание" for r in rows)])
-        if chk:
-            for cell in ss[ss.max_row][:3]:
-                cell.fill = PatternFill("solid", fgColor=FILLS["Проверить"])
-    for row in ss.iter_rows(min_row=4):
-        row[2].number_format = "# ##0"
-        row[3].alignment = Alignment(wrap_text=True, vertical="top")
-    ss["A1"].font = Font(italic=True)
-    for cell in ss[3]:
+    hdr = len(notes) + 2
+    ss.append(SUM_HEADERS)
+    for col in range(1, len(SUM_HEADERS) + 1):
+        cell = ss.cell(row=hdr, column=col)
         cell.font = Font(bold=True)
         cell.alignment = Alignment(wrap_text=True, vertical="top")
-    for col, w in {"A": 12, "B": 12, "C": 14, "D": 60, "E": 14, "F": 12}.items():
+    r = hdr
+    for store, s in summarize(result).items():
+        r += 1
+        vals = [store, s["Проверить"], s["Уточнить"], s["Ожидание"]] + \
+               [s["kinds"].get(k) or Decimal(0) for k in (KIND_EXPECTED, KIND_FEE, KIND_RETURN, KIND_OTHER)] + \
+               ["; ".join(f"{k}: {v}" for k, v in s["reasons"].items()) or "—"]
+        for col, v in enumerate(vals, start=1):
+            cell = ss.cell(row=r, column=col, value=v)
+            if 5 <= col <= 8:
+                cell.number_format = MONEY_FMT
+        ss.cell(row=r, column=9).alignment = Alignment(wrap_text=True, vertical="top")
+        if s["Проверить"] or s["Уточнить"]:
+            for col in (1, 2, 3):
+                ss.cell(row=r, column=col).fill = FILLS["Проверить" if s["Проверить"] else "Уточнить"]
+    for col, w in zip("ABCDEFGHI", (12, 11, 11, 11, 16, 14, 14, 14, 60)):
         ss.column_dimensions[col].width = w
 
-    # --- Лист 2: все строки
     ws = wb.create_sheet("Строки")
-    ws.append(["Магазин", "Заказ", "Статус выдачи (Kaspi)", "Результат", "Причина",
-               "Подробности", "Сумма под вопросом, ₸"])
-    order = {"Проверить": 0, "Уточнить": 1, "Ожидание": 2, "Сходится": 3}
-    for r in sorted(results, key=lambda r: (order[r["status"]], r["store"], r["order"])):
-        ws.append([r["store"], r["order"], r["kaspi_status"], r["status"], r["reason"],
-                   r["detail"], r["amount"] or None])
-        for cell in ws[ws.max_row]:
-            cell.fill = PatternFill("solid", fgColor=FILLS[r["status"]])
-        ws[ws.max_row][6].number_format = "# ##0"
-    autosize(ws, {"A": 12, "B": 10, "C": 14, "D": 12, "E": 30, "F": 60, "G": 14})
+    ws.append(ROW_HEADERS)
+    ncols = len(ROW_HEADERS)
+    if naive:
+        for it in result.items:
+            ws.append(_row_values(it))
+            for cell in ws[ws.max_row]:
+                cell.fill = FILLS[it.status]
+            ws[ws.max_row][ncols - 1].number_format = MONEY_FMT
+    else:
+        for i, it in enumerate(result.items, start=2):
+            fill = FILLS[it.status]
+            for col, v in enumerate(_row_values(it), start=1):
+                cell = ws.cell(row=i, column=col, value=v)
+                cell.fill = fill
+            ws.cell(row=i, column=ncols).number_format = MONEY_FMT
+    for col in range(1, ncols + 1):
+        ws.cell(row=1, column=col).font = Font(bold=True)
+    for col, w in zip("ABCDEFGHIJ", (12, 10, 10, 10, 10, 14, 11, 34, 60, 14)):
+        ws.column_dimensions[col].width = w
 
-    # --- Лист 3: что вымышлено и что уточнить
     fs = wb.create_sheet("Поля и допущения")
-    fs.append(["Поле в демо", "Файл", "Статус", "Что уточнить у бухгалтера"])
+    fs.append(["Поле / параметр", "Файл", "Статус", "Что уточнить у бухгалтера"])
     for row in [
-        ("Магазин", "оба", "вымышлено", "Как в выгрузках называется точка/магазин и совпадает ли с 1С"),
-        ("Номер заказа", "оба", "вымышлено", "Есть ли номер заказа Kaspi в 1С и в каком поле"),
-        ("Статус выдачи, Дата выдачи", "Kaspi", "вымышлено", "Где бухгалтер берёт статус: выгрузка заказов, Аналитика, у клиента?"),
-        ("Сумма, Комиссия, Зачислено", "Kaspi", "вымышлено", "Точные названия колонок в выгрузке Kaspi Pay/Магазина"),
-        ("Дата зачисления", "Kaspi", "вымышлено", "Есть ли связь зачисления с заказом или только общая сумма за день"),
-        ("Комиссия в 1С, Поступило", "1С", "вымышлено", "Из какого отчёта 1С брать: ОСВ по 1274/7210, выписка, свой отчёт"),
-        ("Срок выплаты после выдачи", "параметр", "гипотеза: 3 дн.", "Реальный срок по договору магазина с Kaspi"),
-        ("Период выписки", "параметр", "задаётся при запуске", "За какой период бухгалтер обычно сверяет"),
-        ("Допуск 1 ₸", "параметр", "гипотеза", "Какой допуск на округление считать нормой"),
+        ("Все заголовки шаблона Kaspi", "Kaspi", "вымышлено, НЕ проверено", ", ".join(KASPI_COLUMNS.values())),
+        ("Все заголовки шаблона 1С", "1С", "вымышлено, НЕ проверено", ", ".join(ONEC_COLUMNS.values())),
+        ("Магазин", "оба", "вымышлено", "Как называется точка в выгрузках и совпадает ли с 1С"),
+        ("Номер заказа", "оба", "вымышлено", "Есть ли номер заказа Kaspi в 1С; хранится ли он текстом (ведущие нули)"),
+        ("Статус выдачи, Дата выдачи", "Kaspi", "вымышлено", "Откуда брать статус и дату получения заказа покупателем"),
+        ("Тип операции", "оба", "вымышлено", "Значения: Kaspi Продажа/Возврат, 1С Реализация/Возврат — какие реальные?"),
+        ("Сумма, Комиссия, Зачислено", "Kaspi", "вымышлено", "Точные названия колонок и знак сумм у возвратов"),
+        ("Дата зачисления", "Kaspi", "вымышлено", "Привязано ли зачисление к заказу или приходит одной суммой за день"),
+        ("Комиссия в 1С, Поступило", "1С", "вымышлено", "Из какого отчёта 1С брать (ОСВ по 1274/7210, выписка)"),
+        ("Срок выплаты после выдачи", "параметр", f"условие демо: {result.payout_days} дн.", "Реальный срок по договору с Kaspi"),
+        ("Сопоставление возвратов", "логика", "допущение", "Возвраты сопоставляются по сумме; нет ли у них своего номера операции"),
+        ("Допуск 1,00 ₸", "параметр", "допущение", "Какой допуск на округление считать нормой"),
+        ("Форматы текста", "импорт", "допущение", "Суммы 1234,50 / 1 234.50; даты 2026-11-18 / 18.11.2026"),
     ]:
         fs.append(row)
-    autosize(fs, {"A": 28, "B": 10, "C": 20, "D": 70})
+    for col in range(1, 5):
+        fs.cell(row=1, column=col).font = Font(bold=True)
+    for col, w in zip("ABCD", (30, 10, 24, 80)):
+        fs.column_dimensions[col].width = w
+    wb.save(out_path)
 
-    wb.save("recon_report.xlsx")
 
-    for r in results:
-        print(f"{r['store']:10} {r['order']:7} {r['kaspi_status']:7} {r['status']:10} "
-              f"{r['reason']:34} " + f"{r['amount']:>8_}".replace("_", " "))
-    print("\nОтчёт: recon_report.xlsx (листы: Сводка, Строки, Поля и допущения)")
+# ---------------------------------------------------------------- CLI
+
+def _iso(s):
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"неверная дата {s!r}, нужен формат ГГГГ-ММ-ДД")
+
+
+def _same_path(a, b):
+    try:
+        return os.path.realpath(a) == os.path.realpath(b) or \
+            (os.path.exists(a) and os.path.exists(b) and os.path.samefile(a, b))
+    except OSError:
+        return False
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Локальная сверка Kaspi ↔ 1С (демо)")
+    ap.add_argument("kaspi")
+    ap.add_argument("onec")
+    ap.add_argument("--from", dest="st_from", required=True, type=_iso)
+    ap.add_argument("--to", dest="st_to", required=True, type=_iso)
+    ap.add_argument("--payout-days", type=int, default=DEMO_PAYOUT_DAYS)
+    ap.add_argument("--out", default="recon_report.xlsx")
+    ap.add_argument("--kaspi-sheet")
+    ap.add_argument("--1c-sheet", dest="onec_sheet")
+    a = ap.parse_args(argv)
+    try:
+        for p in (a.kaspi, a.onec):
+            if _same_path(a.out, p):
+                raise InputError(f"Путь отчёта {a.out} совпадает с входным файлом {p}")
+        res = reconcile(a.kaspi, a.onec, a.st_from, a.st_to, a.payout_days, a.kaspi_sheet, a.onec_sheet)
+        write_report(res, a.out)
+    except InputError as e:
+        print(f"Ошибка: {e}", file=sys.stderr)
+        return 2
+    for it in res.items:
+        print(f"{it.store:10} {it.order:7} {TYPE_LABEL.get(it.op, '?'):8} {it.status:10} "
+              f"{'; '.join(i.reason for i in it.issues):45} {fmt_money(it.amount):>10}")
+    errs = [i.detail for it in res.items for i in it.issues if i.reason == "Ошибка импорта"]
+    for e in errs:
+        print(f"Диагностика импорта: {e}", file=sys.stderr)
+    print(f"\nИсключено вне периода: {len(res.excluded)}. Отчёт: {a.out} (листы: Сводка, Строки, Поля и допущения)")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
