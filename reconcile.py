@@ -18,6 +18,7 @@ import argparse
 import os
 import re
 import sys
+import warnings
 from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -57,7 +58,9 @@ FILLS = {s: PatternFill("solid", fgColor=c) for s, c in
          {"Проверить": "F8D7DA", "Уточнить": "FFE5B4", "Ожидание": "FFF3CD", "Сходится": "D4EDDA"}.items()}
 
 # Вид суммы под вопросом: суммы разных видов нельзя складывать в «потерянные деньги».
-KIND_EXPECTED, KIND_FEE, KIND_RETURN, KIND_OTHER = "expected", "fee", "return", "other"
+KIND_EXPECTED, KIND_UNCONFIRMED, KIND_FEE, KIND_RETURN, KIND_OTHER = \
+    "expected", "unconfirmed", "fee", "return", "other"
+MAX_DIGITS = 15  # Excel хранит не больше 15 значащих цифр числа
 
 
 class InputError(Exception):
@@ -124,6 +127,14 @@ def fmt_money(v):
     return s[:-3] if s.endswith(",00") else s
 
 
+def _check_digits(dec, raw):
+    digits = len(dec.as_tuple().digits)
+    if digits > MAX_DIGITS:
+        raise ValueError(f"слишком длинное число {raw!r}: {digits} цифр, "
+                         f"Excel точно хранит не больше {MAX_DIGITS}")
+    return dec
+
+
 def parse_money(v):
     """Деньги -> Decimal с точностью до тиына. Пустая ячейка -> None (это не ноль)."""
     if v is None:
@@ -131,18 +142,18 @@ def parse_money(v):
     if isinstance(v, bool):
         raise ValueError(f"логическое значение {v!r} вместо суммы")
     if isinstance(v, int):
-        return Decimal(v)
+        return _check_digits(Decimal(v), v)
     if isinstance(v, float):
-        return Decimal(repr(v)).quantize(CENT)
+        return _check_digits(Decimal(repr(v)).quantize(CENT), v)
     if isinstance(v, Decimal):
-        return v.quantize(CENT)
+        return _check_digits(v.quantize(CENT), v)
     if isinstance(v, str):
         s = v.replace(" ", "").replace(" ", "").strip()
         if s == "":
             return None
         if not _MONEY_TEXT.match(s):
             raise ValueError(f"текст {v!r} не похож на сумму (поддерживается 1234,50 или 1 234.50)")
-        return Decimal(s.replace(",", ".")).quantize(CENT)
+        return _check_digits(Decimal(s.replace(",", ".")).quantize(CENT), v)
     raise ValueError(f"тип {type(v).__name__} вместо суммы")
 
 
@@ -157,6 +168,8 @@ def parse_date(v):
         s = v.strip()
         if s == "":
             return None
+        if s.startswith("#"):
+            raise ValueError(f"ошибка Excel {s}: вероятно, число даты вне допустимого диапазона")
         for f in _DATE_FORMATS:
             try:
                 return datetime.strptime(s, f).date()
@@ -203,6 +216,13 @@ def _norm_header(v):
 # ---------------------------------------------------------------- импорт файла
 
 def read_table(path, sheet, columns, src):
+    # openpyxl предупреждает о датах вне диапазона и подставляет #VALUE!; это ловит parse_date.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*outside the limits for dates.*", category=UserWarning)
+        return _read_table(path, sheet, columns, src)
+
+
+def _read_table(path, sheet, columns, src):
     """Читает лист по заголовкам шаблона. Файловые ошибки -> InputError,
     ошибки ячеек -> Row.errors (строка не пропускается)."""
     if not os.path.isfile(path):
@@ -275,8 +295,18 @@ def _sort_key(r):
             d.get("fee") or Decimal(0), d.get("paid") or Decimal(0), r.src, r.rownum)
 
 
-def match(krows, crows):
-    """Сопоставляет операции внутри «магазин + номер заказа + тип». Неоднозначное -> Уточнить."""
+def _bucket(r, period):
+    """Положение даты операции относительно периода сверки: -1 до, 0 внутри, 1 после."""
+    dt = r.data.get("date")
+    if period is None or dt is None:
+        return 0
+    return -1 if dt < period[0] else (1 if dt > period[1] else 0)
+
+
+def match(krows, crows, period=None):
+    """Сопоставляет операции внутри «магазин + номер заказа + тип». Неоднозначное -> Уточнить.
+    Возвраты парой только при одинаковой сумме И одинаковом положении дат относительно
+    периода сверки: общего ID операции в шаблоне нет."""
     items = []
     groups = defaultdict(lambda: ([], []))
     for r in krows + crows:
@@ -330,18 +360,33 @@ def match(krows, crows):
             by_amt[r.data["amount"]][1].append(r)
         left_k, left_c = [], []
         for amt in sorted(by_amt, key=lambda a: (a is None, a or 0)):
-            ka, ca = by_amt[amt]
-            if len(ka) == 1 and len(ca) == 1:
-                items.append(Item(store, order, "return", ka, ca))
-            elif ka and ca:
-                it = Item(store, order, "return", ka, ca)
-                it.issues.append(Issue("Уточнить", "Несколько возвратов на одну сумму",
-                                       detail="Нельзя однозначно сопоставить строки: "
-                                              + ", ".join(r.ref for r in ka + ca)))
+            ka_all, ca_all = by_amt[amt]
+            rest_k, rest_c = [], []
+            for b in (-1, 0, 1):
+                ka = [r for r in ka_all if _bucket(r, period) == b]
+                ca = [r for r in ca_all if _bucket(r, period) == b]
+                if len(ka) == 1 and len(ca) == 1:
+                    items.append(Item(store, order, "return", ka, ca))
+                elif ka and ca:
+                    it = Item(store, order, "return", ka, ca)
+                    it.issues.append(Issue("Уточнить", "Несколько возвратов на одну сумму",
+                                           detail="Нельзя однозначно сопоставить строки: "
+                                                  + ", ".join(r.ref for r in ka + ca)))
+                    items.append(it)
+                else:
+                    rest_k += ka
+                    rest_c += ca
+            if rest_k and rest_c:
+                # та же сумма, но даты в разных периодах: без общего ID это не доказанная пара
+                it = Item(store, order, "return", rest_k, rest_c)
+                it.issues.append(Issue("Уточнить", "Возврат совпадает по сумме только с операцией другого периода",
+                                       detail="Общего ID нет, даты в разных периодах: "
+                                              + ", ".join(f"{r.ref} ({r.data['date']:%d.%m.%Y})"
+                                                          for r in rest_k + rest_c)))
                 items.append(it)
             else:
-                left_k += ka
-                left_c += ca
+                left_k += rest_k
+                left_c += rest_c
         if left_k and left_c:
             it = Item(store, order, "return", left_k, left_c)
             it.issues.append(Issue("Уточнить", "Возвраты не сопоставляются по сумме",
@@ -363,9 +408,12 @@ def _diff(a, b):
     return abs(a - b) > TOLERANCE
 
 
-def _compare_money(issues, label, kind, kv, cv, kname, cname):
+def _compare_money(issues, label, kind, kv, cv, kname, cname, both_empty_ok=True):
     """Сравнивает одно денежное поле. Пустое и ноль — разные значения."""
     if kv is None and cv is None:
+        if not both_empty_ok:
+            issues.append(Issue("Уточнить", f"Пустое значение: {label}",
+                                detail=f"{label}: пусто и в Kaspi, и в 1С — совпадением это не считается"))
         return
     if kv is None or cv is None:
         issues.append(Issue("Уточнить", f"Пустое значение: {label}",
@@ -384,7 +432,24 @@ def _check_sign(issues, r, op):
                             detail=f"{r.ref}: {TYPE_LABEL[op]} на {fmt_money(a)}"))
 
 
-def classify(it, st_from, st_to, payout_days):
+def _within(dt, period):
+    return dt is not None and period[0] <= dt <= period[1]
+
+
+def _due(issued, payout_days):
+    """Срок выплаты; None, если дата выходит за пределы календаря."""
+    try:
+        return issued + timedelta(days=payout_days)
+    except OverflowError:
+        return None
+
+
+def _p(period):
+    return f"{period[0]:%d.%m.%Y}–{period[1]:%d.%m.%Y}"
+
+
+def classify(it, period, statement, payout_days):
+    """period — период сверки, statement — период банковской выписки (оба включительно)."""
     if it.issues:           # неоднозначность или ошибка импорта уже найдены
         return
     k = it.k[0] if it.k else None
@@ -429,35 +494,41 @@ def classify(it, st_from, st_to, payout_days):
     net = kd["amount"] - (kd["fee"] or 0)
     status, issued, odate = kd.get("status"), kd.get("issued"), kd.get("date")
     paid, paid_date = kd.get("paid"), kd.get("paid_date")
+    c_paid, c_paid_date = cd.get("paid"), cd.get("paid_date")
 
+    # Неподтверждённые суммы (статус неизвестен) — отдельная категория, не «ожидаемые выплаты».
     if status is None:
-        issues.append(Issue("Уточнить", "Неизвестен статус выдачи", KIND_EXPECTED, net,
+        issues.append(Issue("Уточнить", "Неизвестен статус выдачи", KIND_UNCONFIRMED, net,
                             "Нет статуса выдачи: нельзя решить, ждать ли деньги"))
         return
     if status not in ("Выдан", "В пути"):
-        issues.append(Issue("Уточнить", "Незнакомый статус выдачи", KIND_EXPECTED, net,
+        issues.append(Issue("Уточнить", "Незнакомый статус выдачи", KIND_UNCONFIRMED, net,
                             f"Статус «{status}» не входит в шаблон (Выдан / В пути)"))
         return
     if (paid is None) != (paid_date is None):
         issues.append(Issue("Уточнить", "Противоречивые даты",
-                            detail="Зачисление указано без даты или дата без суммы"))
+                            detail="Зачисление в Kaspi указано без даты или дата без суммы"))
+        return
+    if c_paid is not None and c_paid_date is None:
+        issues.append(Issue("Уточнить", "Нет даты поступления в 1С",
+                            detail=f"{c.ref}: поступило {fmt_money(c_paid)}, дата не указана"))
         return
 
     if status == "В пути":
         if issued is not None or paid is not None:
             issues.append(Issue("Уточнить", "Противоречивые даты",
                                 detail="Заказ «В пути», но есть дата выдачи или зачисление"))
-        elif cd.get("paid") is not None:
+        elif c_paid is not None:
             issues.append(Issue("Уточнить", "В 1С есть поступление, а Kaspi: «В пути»", KIND_OTHER,
-                                cd["paid"], f"1С {fmt_money(cd['paid'])}: проверьте статус заказа"))
+                                c_paid, f"1С {fmt_money(c_paid)}: проверьте статус заказа"))
         elif not issues:
             issues.append(Issue("Ожидание", "Заказ не выдан",
-                                detail=f"В пути {(st_to - odate).days} дн.: деньги до выдачи не ожидаются"))
+                                detail=f"В пути {(period[1] - odate).days} дн.: деньги до выдачи не ожидаются"))
         return
 
     # status == "Выдан"
     if issued is None:
-        issues.append(Issue("Уточнить", "Пустая дата выдачи", KIND_EXPECTED, net,
+        issues.append(Issue("Уточнить", "Пустая дата выдачи", KIND_UNCONFIRMED, net,
                             "Заказ «Выдан», но дата выдачи не указана"))
         return
     if odate and issued < odate:
@@ -468,32 +539,47 @@ def classify(it, st_from, st_to, payout_days):
         issues.append(Issue("Уточнить", "Противоречивые даты",
                             detail=f"Зачисление {paid_date:%d.%m} раньше выдачи {issued:%d.%m}"))
         return
-
-    if paid is None:
-        due = issued + timedelta(days=payout_days)
-        if cd.get("paid") is not None:
-            issues.append(Issue("Проверить", "В 1С поступление, в Kaspi зачисления нет", KIND_OTHER,
-                                cd["paid"], f"1С {fmt_money(cd['paid'])}"))
-        elif due < st_from:
-            issues.append(Issue("Уточнить", "Выписка не покрывает дату", KIND_EXPECTED, net,
-                                f"Выплата ожидалась до {due:%d.%m}, а выписка начинается {st_from:%d.%m}"))
-        elif due > st_to:
-            if not issues:
-                issues.append(Issue("Ожидание", "Срок выплаты после конца выписки",
-                                    detail=f"Выдан {issued:%d.%m}, срок {due:%d.%m} позже конца выписки {st_to:%d.%m}"))
-        else:
-            issues.append(Issue("Проверить", "Выдан, нет зачисления", KIND_EXPECTED, net,
-                                f"Выдан {issued:%d.%m}, ожидали до {due:%d.%m}, выписка по {st_to:%d.%m}"))
+    if c_paid_date and c_paid_date < issued:
+        issues.append(Issue("Уточнить", "Поступление в 1С раньше выдачи",
+                            detail=f"{c.ref}: поступление {c_paid_date:%d.%m} раньше выдачи {issued:%d.%m}"))
+        return
+    due = _due(issued, payout_days)
+    if due is None:
+        issues.append(Issue("Уточнить", "Дата вне допустимого диапазона", KIND_UNCONFIRMED, net,
+                            f"Выдан {issued:%d.%m.%Y}: срок выплаты +{payout_days} дн. выходит за пределы календаря"))
         return
 
-    # Зачисление есть: сравниваем комиссию и зачисление независимо.
-    _compare_money(issues, "Комиссия", KIND_FEE, kd["fee"], cd["fee"], "Kaspi", "1С")
-    if cd.get("paid") is None:
+    # Зачисление учитывается, только если его дата внутри выписки: декабрьская выплата
+    # не закрывает ноябрьское расхождение.
+    k_seen = paid is not None and _within(paid_date, statement)
+    c_seen = c_paid is not None and _within(c_paid_date, statement)
+    if not k_seen:
+        note = f"; зачисление {paid_date:%d.%m.%Y} вне выписки {_p(statement)}" if paid is not None else ""
+        if c_seen:
+            issues.append(Issue("Проверить", "В 1С поступление, в Kaspi зачисления нет", KIND_OTHER,
+                                c_paid, f"1С {fmt_money(c_paid)} от {c_paid_date:%d.%m}{note}"))
+        elif due < statement[0]:
+            issues.append(Issue("Уточнить", "Выписка не покрывает дату", KIND_UNCONFIRMED, net,
+                                f"Выплата ожидалась до {due:%d.%m}, а выписка начинается {statement[0]:%d.%m}{note}"))
+        elif due > statement[1]:
+            if not issues:
+                issues.append(Issue("Ожидание", "Срок выплаты после конца выписки",
+                                    detail=f"Выдан {issued:%d.%m}, срок {due:%d.%m} позже конца выписки "
+                                           f"{statement[1]:%d.%m}{note}"))
+        else:
+            issues.append(Issue("Проверить", "Выдан, нет зачисления", KIND_EXPECTED, net,
+                                f"Выдан {issued:%d.%m}, ожидали до {due:%d.%m}, выписка {_p(statement)}{note}"))
+        return
+
+    # Зачисление в выписке: комиссию и зачисление сравниваем независимо.
+    _compare_money(issues, "Комиссия", KIND_FEE, kd["fee"], cd["fee"], "Kaspi", "1С", both_empty_ok=False)
+    if not c_seen:
+        extra = f" (в 1С {c_paid_date:%d.%m.%Y}, вне выписки)" if c_paid is not None else ""
         issues.append(Issue("Проверить", "Зачисление не отражено в 1С", KIND_OTHER, paid,
-                            f"Kaspi {fmt_money(paid)} vs 1С пусто"))
-    elif _diff(paid, cd["paid"]):
-        issues.append(Issue("Проверить", "Зачисление расходится", KIND_OTHER, abs(paid - cd["paid"]),
-                            f"Kaspi {fmt_money(paid)} vs 1С {fmt_money(cd['paid'])}"))
+                            f"Kaspi {fmt_money(paid)} от {paid_date:%d.%m}, в 1С нет{extra}"))
+    elif _diff(paid, c_paid):
+        issues.append(Issue("Проверить", "Зачисление расходится", KIND_OTHER, abs(paid - c_paid),
+                            f"Kaspi {fmt_money(paid)} vs 1С {fmt_money(c_paid)}"))
 
 
 def _final_status(it):
@@ -508,6 +594,27 @@ def _primary_date(it):
     return None if any(d is None for d in dates) else min(dates)
 
 
+def _row_scope_dates(r, op, payout_days):
+    """Даты, по которым строка попадает в сверку (см. DEMO.md):
+    продажа Kaspi — дата заказа, срок выплаты после выдачи, дата зачисления;
+    продажа 1С — дата документа и дата поступления; возврат — только дата самой операции."""
+    d = r.data
+    if op != "sale":
+        return [d.get("date")]
+    dates = [d.get("date"), d.get("paid_date")]
+    if r.src == "Kaspi" and d.get("status") == "Выдан" and d.get("issued"):
+        dates.append(_due(d["issued"], payout_days))
+    return dates
+
+
+def _in_scope(it, period, payout_days):
+    rows = it.k + it.c
+    if any(r.errors for r in rows) or any(r.data.get("date") is None for r in rows):
+        return True        # без даты или с ошибкой строку нельзя молча исключать
+    scope_rows = it.k if (it.op == "sale" and it.k) else rows
+    return any(_within(dt, period) for r in scope_rows for dt in _row_scope_dates(r, it.op, payout_days))
+
+
 @dataclass
 class Result:
     items: list
@@ -515,29 +622,36 @@ class Result:
     st_from: date
     st_to: date
     payout_days: int
+    stmt_from: date = None
+    stmt_to: date = None
 
 
 def reconcile(kaspi_path, onec_path, st_from, st_to, payout_days=DEMO_PAYOUT_DAYS,
-              kaspi_sheet=None, onec_sheet=None):
+              kaspi_sheet=None, onec_sheet=None, stmt_from=None, stmt_to=None):
+    """st_from/st_to — период сверки; stmt_from/stmt_to — период банковской выписки
+    (по умолчанию совпадает с периодом сверки)."""
+    stmt_from = stmt_from or st_from
+    stmt_to = stmt_to or st_to
     if st_from > st_to:
-        raise InputError(f"Начало периода {st_from:%d.%m.%Y} позже конца {st_to:%d.%m.%Y}")
+        raise InputError(f"Начало периода сверки {st_from:%d.%m.%Y} позже конца {st_to:%d.%m.%Y}")
+    if stmt_from > stmt_to:
+        raise InputError(f"Начало периода выписки {stmt_from:%d.%m.%Y} позже конца {stmt_to:%d.%m.%Y}")
     if payout_days < 0:
         raise InputError(f"--payout-days не может быть отрицательным: {payout_days}")
+    period, statement = (st_from, st_to), (stmt_from, stmt_to)
     krows = read_table(kaspi_path, kaspi_sheet, KASPI_COLUMNS, "Kaspi")
     crows = read_table(onec_path, onec_sheet, ONEC_COLUMNS, "1С")
     items, excluded = [], []
-    for it in match(krows, crows):
-        d = _primary_date(it)
-        # Дата операции решает, входит ли она в период. Без даты строку не исключаем.
-        if d is not None and not (st_from <= d <= st_to) and not it.issues:
+    for it in match(krows, crows, period):
+        if not _in_scope(it, period, payout_days):
             excluded.append(it)
             continue
-        classify(it, st_from, st_to, payout_days)
+        classify(it, period, statement, payout_days)
         it.status = _final_status(it)
         items.append(it)
     items.sort(key=lambda i: (STATUS_ORDER[i.status], i.store, i.order, i.op,
                               str(_primary_date(i) or ""), str(i.amount)))
-    return Result(items, excluded, st_from, st_to, payout_days)
+    return Result(items, excluded, st_from, st_to, payout_days, stmt_from, stmt_to)
 
 
 # ---------------------------------------------------------------- отчёт
@@ -545,9 +659,10 @@ def reconcile(kaspi_path, onec_path, st_from, st_to, payout_days=DEMO_PAYOUT_DAY
 ROW_HEADERS = ["Магазин", "Заказ", "Операция", "Строки Kaspi", "Строки 1С", "Статус выдачи (Kaspi)",
                "Результат", "Причины", "Подробности", "Сумма под вопросом, ₸"]
 SUM_HEADERS = ["Магазин", "Проверить, строк", "Уточнить, строк", "Ожидание, строк",
-               "Ожидаемые выплаты без зачисления, ₸", "Разницы по комиссиям, ₸",
-               "Возвраты не сведены, ₸", "Прочие расхождения, ₸", "Причины (строк)"]
-KIND_COL = {KIND_EXPECTED: 4, KIND_FEE: 5, KIND_RETURN: 6, KIND_OTHER: 7}
+               "Ожидаемые выплаты без зачисления, ₸", "Суммы при неизвестном статусе, ₸",
+               "Разницы по комиссиям, ₸", "Возвраты не сведены, ₸", "Прочие расхождения, ₸",
+               "Причины (строк)"]
+SUM_KINDS = (KIND_EXPECTED, KIND_UNCONFIRMED, KIND_FEE, KIND_RETURN, KIND_OTHER)
 MONEY_FMT = "# ##0.00"
 
 
@@ -571,17 +686,29 @@ def summarize(result):
     return by_store
 
 
+def _put(ws, row, col, value):
+    """Пишет значение; входной текст остаётся текстом (без превращения «=...» в формулу)."""
+    cell = ws.cell(row=row, column=col, value=value)
+    if isinstance(value, str):
+        cell.data_type = "s"
+    return cell
+
+
 def write_report(result, out_path, naive=False):
     """naive=True воспроизводит старый способ записи (ws.max_row на каждую строку) — только для замера."""
     wb = Workbook()
     ss = wb.active
     ss.title = "Сводка"
     notes = [
-        f"Выписка {result.st_from:%d.%m.%Y}–{result.st_to:%d.%m.%Y}. Условие демо: деньги ожидаются через "
-        f"{result.payout_days} дн. после получения заказа покупателем ({KASPI_RULE_URL}).",
+        f"Период сверки {result.st_from:%d.%m.%Y}–{result.st_to:%d.%m.%Y}; банковская выписка "
+        f"{result.stmt_from:%d.%m.%Y}–{result.stmt_to:%d.%m.%Y}.",
+        f"Условие демо: деньги ожидаются через {result.payout_days} дн. после получения заказа "
+        f"покупателем ({KASPI_RULE_URL}). Зачисления вне выписки не учитываются.",
+        "В сверку попадают: продажа — если дата заказа, срок выплаты или дата зачисления в периоде; "
+        "возврат — по дате самого возврата.",
         "Данные вымышленные. Схемы колонок Kaspi и 1С НЕ проверены на реальных выгрузках.",
         "Суммы в колонках разного вида: их нельзя складывать и считать потерянными деньгами.",
-        f"Исключено вне периода по дате операции: {len(result.excluded)}.",
+        f"Исключено вне периода сверки: {len(result.excluded)}.",
     ]
     for n in notes:
         ss.append([n])
@@ -597,17 +724,17 @@ def write_report(result, out_path, naive=False):
     for store, s in summarize(result).items():
         r += 1
         vals = [store, s["Проверить"], s["Уточнить"], s["Ожидание"]] + \
-               [s["kinds"].get(k) or Decimal(0) for k in (KIND_EXPECTED, KIND_FEE, KIND_RETURN, KIND_OTHER)] + \
+               [s["kinds"].get(k) or Decimal(0) for k in SUM_KINDS] + \
                ["; ".join(f"{k}: {v}" for k, v in s["reasons"].items()) or "—"]
         for col, v in enumerate(vals, start=1):
-            cell = ss.cell(row=r, column=col, value=v)
-            if 5 <= col <= 8:
+            cell = _put(ss, r, col, v)
+            if 5 <= col <= 9:
                 cell.number_format = MONEY_FMT
-        ss.cell(row=r, column=9).alignment = Alignment(wrap_text=True, vertical="top")
+        ss.cell(row=r, column=10).alignment = Alignment(wrap_text=True, vertical="top")
         if s["Проверить"] or s["Уточнить"]:
             for col in (1, 2, 3):
                 ss.cell(row=r, column=col).fill = FILLS["Проверить" if s["Проверить"] else "Уточнить"]
-    for col, w in zip("ABCDEFGHI", (12, 11, 11, 11, 16, 14, 14, 14, 60)):
+    for col, w in zip("ABCDEFGHIJ", (12, 11, 11, 11, 16, 16, 14, 14, 14, 60)):
         ss.column_dimensions[col].width = w
 
     ws = wb.create_sheet("Строки")
@@ -618,13 +745,14 @@ def write_report(result, out_path, naive=False):
             ws.append(_row_values(it))
             for cell in ws[ws.max_row]:
                 cell.fill = FILLS[it.status]
+                if isinstance(cell.value, str):
+                    cell.data_type = "s"
             ws[ws.max_row][ncols - 1].number_format = MONEY_FMT
     else:
         for i, it in enumerate(result.items, start=2):
             fill = FILLS[it.status]
             for col, v in enumerate(_row_values(it), start=1):
-                cell = ws.cell(row=i, column=col, value=v)
-                cell.fill = fill
+                _put(ws, i, col, v).fill = fill
             ws.cell(row=i, column=ncols).number_format = MONEY_FMT
     for col in range(1, ncols + 1):
         ws.cell(row=1, column=col).font = Font(bold=True)
@@ -644,7 +772,10 @@ def write_report(result, out_path, naive=False):
         ("Дата зачисления", "Kaspi", "вымышлено", "Привязано ли зачисление к заказу или приходит одной суммой за день"),
         ("Комиссия в 1С, Поступило", "1С", "вымышлено", "Из какого отчёта 1С брать (ОСВ по 1274/7210, выписка)"),
         ("Срок выплаты после выдачи", "параметр", f"условие демо: {result.payout_days} дн.", "Реальный срок по договору с Kaspi"),
-        ("Сопоставление возвратов", "логика", "допущение", "Возвраты сопоставляются по сумме; нет ли у них своего номера операции"),
+        ("Сопоставление возвратов", "логика", "допущение",
+         "Пара только при той же сумме и датах в одном периоде; есть ли у возврата свой ID операции"),
+        ("Период выписки", "параметр", "--statement-from/--statement-to",
+         "За какой период выгружается выписка; учитывать ли зачисления по дате выписки или по дате операции"),
         ("Допуск 1,00 ₸", "параметр", "допущение", "Какой допуск на округление считать нормой"),
         ("Форматы текста", "импорт", "допущение", "Суммы 1234,50 / 1 234.50; даты 2026-11-18 / 18.11.2026"),
     ]:
@@ -679,6 +810,8 @@ def main(argv=None):
     ap.add_argument("onec")
     ap.add_argument("--from", dest="st_from", required=True, type=_iso)
     ap.add_argument("--to", dest="st_to", required=True, type=_iso)
+    ap.add_argument("--statement-from", type=_iso, help="начало банковской выписки (по умолчанию --from)")
+    ap.add_argument("--statement-to", type=_iso, help="конец банковской выписки (по умолчанию --to)")
     ap.add_argument("--payout-days", type=int, default=DEMO_PAYOUT_DAYS)
     ap.add_argument("--out", default="recon_report.xlsx")
     ap.add_argument("--kaspi-sheet")
@@ -688,8 +821,12 @@ def main(argv=None):
         for p in (a.kaspi, a.onec):
             if _same_path(a.out, p):
                 raise InputError(f"Путь отчёта {a.out} совпадает с входным файлом {p}")
-        res = reconcile(a.kaspi, a.onec, a.st_from, a.st_to, a.payout_days, a.kaspi_sheet, a.onec_sheet)
-        write_report(res, a.out)
+        res = reconcile(a.kaspi, a.onec, a.st_from, a.st_to, a.payout_days, a.kaspi_sheet, a.onec_sheet,
+                        a.statement_from, a.statement_to)
+        try:
+            write_report(res, a.out)
+        except OSError as e:
+            raise InputError(f"не удалось записать отчёт {a.out}: {e.strerror or e}") from e
     except InputError as e:
         print(f"Ошибка: {e}", file=sys.stderr)
         return 2

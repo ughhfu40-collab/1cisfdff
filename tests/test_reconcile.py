@@ -206,7 +206,9 @@ def test_due_before_statement_start():
     c = rc.Row("1С", "c", "S", 2, dict(store="М", order="K-1", date=d(2026, 11, 2), type="Реализация",
                                        amount=Decimal(100), fee=Decimal(0), paid_date=None, paid=None))
     it.k, it.c = [k], [c]
-    rc.classify(it, d(2026, 11, 10), d(2026, 11, 30), 3)   # срок 05.11 < 10.11
+    period = (d(2026, 11, 1), d(2026, 11, 30))
+    statement = (d(2026, 11, 10), d(2026, 11, 30))
+    rc.classify(it, period, statement, 3)   # срок 05.11 < начала выписки 10.11
     assert it.issues[0].reason == "Выписка не покрывает дату"
     assert rc._final_status(it) == "Уточнить"
 
@@ -226,8 +228,11 @@ def test_operation_date_period_boundaries(tmp_path):
               ksale("D", odate=d(2026, 11, 26), issued=d(2026, 11, 26), paid_date=d(2026, 11, 26))]
     rows_c = [csale(o) for o in "ABCD"]
     res = run(tmp_path, rows_k, rows_c)
-    assert sorted(i.order for i in res.items) == ["A", "B"]
-    assert sorted(i.order for i in res.excluded) == ["C", "D"]
+    # C: заказ 31.10, но зачисление 01.11 — внутри периода. Раньше (73aa8ce) тест ждал, что
+    # C исключён по дате заказа; это закрепляло ошибку: октябрьский заказ с ноябрьской
+    # выплатой пропадал из ноябрьской сверки.
+    assert sorted(i.order for i in res.items) == ["A", "B", "C"]
+    assert sorted(i.order for i in res.excluded) == ["D"]
 
 
 def test_return_after_month_close_is_excluded(tmp_path):
@@ -403,11 +408,13 @@ def test_summary_separates_kinds(tmp_path):
     ws = load_workbook(out)["Сводка"]
     hdr_row = next(i for i, r in enumerate(ws.iter_rows(values_only=True), 1) if r[0] == "Магазин")
     data = {r[0]: r for r in ws.iter_rows(min_row=hdr_row + 1, values_only=True)}
-    # Магазин Г: ожидаемые выплаты 40 725 + 34 390 (Уточнить), комиссия 950, возвратов нет
-    assert data["Магазин Г"][4] == 75115 and data["Магазин Г"][5] == 950 and data["Магазин Г"][6] == 0
-    assert data["Магазин Б"][5] == 9600 and data["Магазин Б"][6] == 13200
-    assert data["Магазин В"][7] == 29000
-    assert any("нельзя складывать" in str(r[0]) for r in ws.iter_rows(max_row=4, values_only=True))
+    # Магазин Г: подтверждённые ожидаемые выплаты 40 725 отдельно от 34 390 при неизвестном
+    # статусе (раньше тест закреплял их сумму 75 115), комиссия 950, возвратов нет
+    g = data["Магазин Г"]
+    assert (g[4], g[5], g[6], g[7]) == (40725, 34390, 950, 0)
+    assert data["Магазин Б"][6] == 9600 and data["Магазин Б"][7] == 13200
+    assert data["Магазин В"][8] == 29000
+    assert any("нельзя складывать" in str(r[0]) for r in ws.iter_rows(max_row=8, values_only=True))
 
 
 # ------------------------------------------------------------ 5. защита входных файлов и запись
