@@ -226,7 +226,9 @@ def test_operation_date_period_boundaries(tmp_path):
               ksale("B", odate=d(2026, 11, 25), issued=d(2026, 11, 25), paid_date=d(2026, 11, 25)),
               ksale("C", odate=d(2026, 10, 31), issued=d(2026, 10, 31), paid_date=d(2026, 11, 1)),
               ksale("D", odate=d(2026, 11, 26), issued=d(2026, 11, 26), paid_date=d(2026, 11, 26))]
-    rows_c = [csale(o) for o in "ABCD"]
+    # Даты 1С согласованы с Kaspi: после d598053 продажа отбирается по датам обеих сторон,
+    # и прежние даты-заглушки 1С (06.11/07.11) втягивали заказ D от 26.11 в ноябрь.
+    rows_c = [csale(r[1], ddate=r[4], paid_date=r[8]) for r in rows_k]
     res = run(tmp_path, rows_k, rows_c)
     # C: заказ 31.10, но зачисление 01.11 — внутри периода. Раньше (73aa8ce) тест ждал, что
     # C исключён по дате заказа; это закрепляло ошибку: октябрьский заказ с ноябрьской

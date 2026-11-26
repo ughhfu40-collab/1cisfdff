@@ -68,7 +68,8 @@ def test_december_payout_does_not_close_november_gap(tmp_path):
     [it] = nov(tmp_path, k, c).items
     assert it.status == "Проверить"
     assert it.issues[0].reason == "Выдан, нет зачисления"
-    assert "03.12" in it.issues[0].detail and "вне выписки" in it.issues[0].detail
+    # формулировка уточнена: выплата после конца периода сверки, а не просто «вне выписки»
+    assert "03.12" in it.issues[0].detail and "после конца периода сверки" in it.issues[0].detail
 
 
 def test_statement_not_covering_due_reachable_via_cli(tmp_path):
