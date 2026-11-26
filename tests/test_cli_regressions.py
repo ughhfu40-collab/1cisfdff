@@ -170,3 +170,45 @@ def test_unpaid_sale_with_empty_fee_is_not_confirmed_expected(tmp_path):
     s = summary["М"]
     assert s["Ожидаемые выплаты без зачисления, ₸"] == 0
     assert s["Суммы при неизвестном статусе, ₸"] == 10000
+
+
+# ------------------------------------------------------------ регрессии, воспроизведённые на ed995af
+
+def test_1c_receipt_date_without_amount(tmp_path):
+    rows, _ = cli(tmp_path, [ksale("K-1")], [csale("K-1", paid=None)], *NOV)
+    r = only(rows)
+    assert r["Результат"] == "Уточнить"
+    assert "1С стр. 2" in r["Подробности"] and "«Поступило, ₸»" in r["Подробности"]
+
+
+def test_unpaid_sale_fee_exceeds_amount(tmp_path):
+    k = [ksale("K-1", amount=1000, fee=1500, paid_date=None, paid=None)]
+    c = [csale("K-1", amount=1000, fee=0, paid_date=None, paid=None)]
+    rows, summary = cli(tmp_path, k, c, *NOV)
+    r = only(rows)
+    assert r["Результат"] == "Уточнить" and "Комиссия больше суммы" in r["Причины"]
+    s = summary["М"]
+    assert s["Ожидаемые выплаты без зачисления, ₸"] == 0
+    assert all((v or 0) >= 0 for key, v in s.items() if key.endswith("₸"))
+
+
+def test_one_sided_return_checks_payout_and_keeps_missing_pair(tmp_path):
+    k = [ksale("K-1"), kret("K-1", -2000)]
+    k[1][9] = 1800                      # выплата по возврату с неверным знаком
+    rows, summary = cli(tmp_path, k, [csale("K-1")], *NOV)
+    r = only(rows, "Возврат")
+    assert r["Результат"] == "Уточнить"
+    assert "Знак выплаты" in r["Причины"] and "Возврат не проведён в 1С" in r["Причины"]
+    assert summary["М"]["Возвраты не сведены, ₸"] == 2000
+
+
+def test_matched_return_documents_without_money_movement(tmp_path):
+    k = [ksale("K-1"), kret("K-1", -2000)]
+    c = [csale("K-1"), cret("K-1", -2000)]
+    for row, (di, pi) in ((k[1], (8, 9)), (c[1], (6, 7))):
+        row[di] = None
+        row[pi] = None
+    rows, _ = cli(tmp_path, k, c, *NOV)
+    r = only(rows, "Возврат")
+    assert r["Результат"] != "Сходится"
+    assert "Документы возврата совпали" in r["Причины"] and "движение денег не проверено" in r["Причины"]

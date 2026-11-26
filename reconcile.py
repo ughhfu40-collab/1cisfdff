@@ -470,8 +470,15 @@ def _check_payout(issues, r, op):
     d = r.data
     paid, pd = d.get("paid"), d.get("paid_date")
     if (paid is None) != (pd is None):
-        issues.append(Issue("Уточнить", "Выплата без даты или дата без суммы",
-                            detail=f"{r.ref}: сумма {fmt_money(paid)}, дата {pd or 'пусто'}"))
+        cols = KASPI_COLUMNS if r.src == "Kaspi" else ONEC_COLUMNS
+        empty = cols["paid"] if paid is None else cols["paid_date"]
+        if r.src == "1С":
+            reason = "Нет даты поступления в 1С" if pd is None else "Нет суммы поступления в 1С"
+        else:
+            reason = "Выплата без даты или дата без суммы"
+        issues.append(Issue("Уточнить", reason,
+                            detail=f"{r.ref}, поле «{empty}»: пусто "
+                                   f"(сумма {fmt_money(paid)}, дата {pd.strftime('%d.%m.%Y') if pd else 'пусто'})"))
         return
     if paid is None:
         return
@@ -501,13 +508,20 @@ def classify(it, period, statement, payout_days):
     cd = c.data if c else None
 
     if it.op == "return":
-        if k and not c:
-            amt = abs(kd["paid"] if kd["paid"] is not None else kd["amount"])
-            it.issues.append(Issue("Проверить", "Возврат не проведён в 1С", KIND_RETURN, amt,
-                                   f"{k.ref}: возврат есть в Kaspi, в 1С документа нет"))
-        elif c and not k:
-            it.issues.append(Issue("Проверить", "Возврат есть в 1С, нет в Kaspi", KIND_RETURN,
-                                   abs(cd["amount"]), f"{c.ref}"))
+        if bool(k) != bool(c):
+            r = k or c
+            payout_issues = []
+            _check_payout(payout_issues, r, "return")
+            it.issues.extend(payout_issues)
+            # Сумма для сводки — из выплаты, только если выплата прошла проверку; иначе из документа.
+            d = r.data
+            amt = abs(d["paid"] if (d["paid"] is not None and not payout_issues) else d["amount"])
+            if k:
+                it.issues.append(Issue("Проверить", "Возврат не проведён в 1С", KIND_RETURN, amt,
+                                       f"{k.ref}: возврат есть в Kaspi, в 1С документа нет"))
+            else:
+                it.issues.append(Issue("Проверить", "Возврат есть в 1С, нет в Kaspi", KIND_RETURN, amt,
+                                       f"{c.ref}: возврат есть в 1С, в Kaspi документа нет"))
         else:
             for r in (k, c):
                 _check_payout(it.issues, r, "return")
@@ -527,7 +541,11 @@ def classify(it, period, statement, payout_days):
                 it.issues.append(Issue("Проверить", "Зачисление по возврату в разных периодах", KIND_RETURN,
                                        abs(seen.data["paid"]),
                                        f"{seen.ref}: {seen.data['paid_date']:%d.%m.%Y}; {other.ref}: {where}"))
-            elif kd["paid"] is not None or cd["paid"] is not None:
+            elif kd["paid"] is None and cd["paid"] is None:
+                it.issues.append(Issue("Уточнить", "Документы возврата совпали; движение денег не проверено",
+                                       detail=f"{k.ref} и {c.ref}: сумма и дата выплаты пусты в обоих файлах; "
+                                              "правило для реальных выгрузок не подтверждено"))
+            else:
                 if not it.issues:
                     it.issues.append(Issue("Ожидание", "Зачисление по возврату после периода",
                                            detail="; ".join(f"{r.ref}: {_where(r.data['paid_date'], period, statement)}"
@@ -552,6 +570,11 @@ def classify(it, period, statement, payout_days):
                             abs(kd["amount"] - cd["amount"]),
                             f"Kaspi {fmt_money(kd['amount'])} vs 1С {fmt_money(cd['amount'])}"))
     net = kd["amount"] - (kd["fee"] or 0)
+    if kd["fee"] is not None and kd["fee"] > kd["amount"]:
+        # Отрицательная «выплата» не может быть ожидаемой: показываем противоречие, сумму в сводку не берём.
+        issues.append(Issue("Уточнить", "Комиссия больше суммы продажи",
+                            detail=f"{k.ref}: сумма {fmt_money(kd['amount'])}, комиссия {fmt_money(kd['fee'])}"))
+        return
     status, issued, odate = kd.get("status"), kd.get("issued"), kd.get("date")
     paid, paid_date = kd.get("paid"), kd.get("paid_date")
     c_paid, c_paid_date = cd.get("paid"), cd.get("paid_date")
@@ -570,9 +593,7 @@ def classify(it, period, statement, payout_days):
                             detail="Зачисление в Kaspi указано без даты или дата без суммы"))
         return
     for r in (k, c):
-        if r.data.get("paid") is not None and r.data["paid"] <= 0:
-            issues.append(Issue("Уточнить", "Знак выплаты не соответствует операции",
-                                detail=f"{r.ref}: продажа, выплата {fmt_money(r.data['paid'])}"))
+        _check_payout(issues, r, "sale")
     if any(i.status == "Уточнить" for i in issues):
         return
     if c_paid is not None and c_paid_date is None:
